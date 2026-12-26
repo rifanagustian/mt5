@@ -1,9 +1,9 @@
 name: XAUUSD Analyst 24/7 (H4/H1 -> M5 S&R + S&D)
 
 on:
-  # Berjalan otomatis setiap 5 menit pada hari pasar buka (Senin - Jumat, UTC)
+  # Berjalan otomatis setiap 5 menit, 24/7 setiap hari (termasuk cek perintah Telegram)
   schedule:
-    - cron: "*/5 * * * 1-5"
+    - cron: "*/5 * * * *"
 
   # Memungkinkan pengujian manual langsung dari tab Actions di GitHub
   workflow_dispatch:
