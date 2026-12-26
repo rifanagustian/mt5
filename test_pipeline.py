@@ -446,8 +446,69 @@ def main() -> int:
             assert len(triggered_calls) == 3
             assert any("STATUS SISTEM ANALISIS PASAR" in txt for _, txt in sent_texts)
 
+            # Uji poll_once (mode GitHub Actions): deduplikasi & persistensi offset
+            poll_triggered: list[str] = []
+            poll_state_file = tmp_path / "poll_once_state.json"
+            poll_cfg = AppConfig(
+                telegram_bot_token="dummy_token",
+                telegram_chat_id="111111111,222222222",
+                control_state_file=str(poll_state_file),
+                cooldown_state_file=str(tmp_path / "poll_cooldown.json"),
+            )
+            poll_notifier = TelegramNotifier(poll_cfg)
+            poll_listener = TelegramCommandListener(
+                config=poll_cfg,
+                notifier=poll_notifier,
+                on_analyze_now=lambda cid: poll_triggered.append(cid),
+            )
+            fake_updates_resp = MagicMock(ok=True, status_code=200)
+            fake_now = int(pd.Timestamp.now(tz="UTC").timestamp())
+            fake_updates_resp.json.return_value = {
+                "ok": True,
+                "result": [
+                    {
+                        "update_id": 5001,
+                        "message": {
+                            "date": fake_now,
+                            "chat": {"id": 999999999},
+                            "text": "/start",
+                        },
+                    },
+                    {
+                        "update_id": 5002,
+                        "message": {
+                            "date": fake_now,
+                            "chat": {"id": 111111111},
+                            "text": "/start",
+                        },
+                    },
+                    {
+                        "update_id": 5003,
+                        "message": {
+                            "date": fake_now,
+                            "chat": {"id": 111111111},
+                            "text": "/analisa",
+                        },
+                    },
+                ],
+            }
+            with patch.object(poll_notifier, "send_text", return_value=True), patch(
+                "telegram_bot_controller.requests.get", return_value=fake_updates_resp
+            ):
+                actions = poll_listener.poll_once()
+            assert actions == ["UNAUTHORIZED", "ON_AND_ANALYZE", "DEDUP_SKIPPED"]
+            assert poll_triggered == ["111111111"]
+
+            # Pastikan offset tersimpan & terbaca ulang pada instance baru (stateless runner)
+            reloaded_listener = TelegramCommandListener(
+                config=poll_cfg,
+                notifier=poll_notifier,
+                on_analyze_now=lambda cid: None,
+            )
+            assert reloaded_listener._offset == 5004
+
         print(
-            "[PASS] 6. TelegramCommandListener (/start, /on, /off, /analisa, /status, & whitelist) OK."
+            "[PASS] 6. TelegramCommandListener (/start, /on, /off, /analisa, /status, poll_once, & whitelist) OK."
         )
 
         print("\n--- CONTOH PESAN TELEGRAM MTF (Skenario BUY VALID) ---")

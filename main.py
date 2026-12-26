@@ -103,6 +103,11 @@ def parse_args() -> argparse.Namespace:
         help="Paksa analisis & kirim Telegram meski candle M5 belum berubah.",
     )
     parser.add_argument(
+        "--check-commands",
+        action="store_true",
+        help="Periksa inbox perintah Telegram sekali sebelum siklus --once (untuk GitHub Actions/Cron).",
+    )
+    parser.add_argument(
         "--interval",
         type=int,
         default=None,
@@ -300,20 +305,6 @@ def main() -> int:
     try:
         fetcher.connect()
 
-        if args.once:
-            run_analysis_cycle(
-                config=config,
-                fetcher=fetcher,
-                feature_engine=feature_engine,
-                analyst=analyst,
-                notifier=notifier,
-                dry_run=args.dry_run,
-                logger=logger,
-                force=args.force,
-                analysis_lock=analysis_lock,
-            )
-            return 0
-
         # Callback on-demand ketika user mengirim /start, /on, atau /analisa di Telegram
         # Hasil analisis langsung dikirim ke seluruh penerima Telegram terdaftar
         def _handle_analyze_now(_reply_chat_id: str) -> None:
@@ -338,6 +329,55 @@ def main() -> int:
                 "source": fetcher.active_source,
                 "last_candle_time": last_candle,
             }
+
+        if args.once:
+            already_analyzed = False
+            is_active = True
+
+            # Mode GitHub Actions / Cron: cek inbox perintah Telegram sekali
+            if args.check_commands and config.enable_telegram_commands and not args.dry_run:
+                controller = TelegramCommandListener(
+                    config=config,
+                    notifier=notifier,
+                    on_analyze_now=_handle_analyze_now,
+                    get_status_info=_get_status_info,
+                    shutdown_event=_SHUTDOWN_EVENT,
+                )
+                actions = controller.poll_once()
+                already_analyzed = any(
+                    act in {"ON_AND_ANALYZE", "ANALYZE_NOW"} for act in actions
+                )
+                is_active = controller.is_enabled
+
+            if args.force and not already_analyzed:
+                run_analysis_cycle(
+                    config=config,
+                    fetcher=fetcher,
+                    feature_engine=feature_engine,
+                    analyst=analyst,
+                    notifier=notifier,
+                    dry_run=args.dry_run,
+                    logger=logger,
+                    force=True,
+                    analysis_lock=analysis_lock,
+                )
+            elif is_active and not already_analyzed:
+                run_analysis_cycle(
+                    config=config,
+                    fetcher=fetcher,
+                    feature_engine=feature_engine,
+                    analyst=analyst,
+                    notifier=notifier,
+                    dry_run=args.dry_run,
+                    logger=logger,
+                    force=False,
+                    analysis_lock=analysis_lock,
+                )
+            elif not is_active:
+                logger.info(
+                    "Siklus otomatis dilewati karena status sistem sedang OFF (/off)."
+                )
+            return 0
 
         # Jalankan listener perintah Telegram real-time 24/7 di background thread
         if config.enable_telegram_commands and not args.dry_run:

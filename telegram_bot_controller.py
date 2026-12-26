@@ -52,28 +52,33 @@ class TelegramCommandListener:
         self.allowed_chat_ids: set[str] = set(config.telegram_chat_ids)
         self.state_path = Path(config.control_state_file)
         self._state_lock = threading.Lock()
-        self._enabled: bool = self._load_enabled_state()
+        self._enabled: bool = True
         self._offset: int | None = None
+        self._load_control_state()
         self._thread: threading.Thread | None = None
 
-    def _load_enabled_state(self) -> bool:
-        """Memuat status ON/OFF terakhir dari file JSON agar persisten saat restart."""
+    def _load_control_state(self) -> None:
+        """Memuat status ON/OFF dan offset `last_update_id` dari file JSON lokal."""
         if not self.state_path.exists():
-            return True
+            return
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and "enabled" in data:
-                return bool(data["enabled"])
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("Gagal membaca %s (%s); default ON.", self.state_path, exc)
-        return True
+            if isinstance(data, dict):
+                if "enabled" in data:
+                    self._enabled = bool(data["enabled"])
+                if data.get("last_update_id") is not None:
+                    self._offset = int(data["last_update_id"]) + 1
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            logger.warning("Gagal membaca %s (%s); memakai default ON.", self.state_path, exc)
 
-    def _save_enabled_state(self, enabled: bool, updated_by: str = "") -> None:
-        """Menyimpan status ON/OFF ke file JSON lokal."""
+    def _save_control_state(self, updated_by: str = "") -> None:
+        """Menyimpan status ON/OFF dan `last_update_id` ke file JSON lokal."""
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            last_update_id = (self._offset - 1) if self._offset is not None else None
             payload = {
-                "enabled": enabled,
+                "enabled": self._enabled,
+                "last_update_id": last_update_id,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "updated_by": updated_by,
             }
@@ -93,7 +98,7 @@ class TelegramCommandListener:
         """Mengubah status ON/OFF secara thread-safe dan menyimpannya ke disk."""
         with self._state_lock:
             self._enabled = enabled
-        self._save_enabled_state(enabled, updated_by=updated_by)
+            self._save_control_state(updated_by=updated_by)
 
     @staticmethod
     def _normalize_command(raw_text: str) -> str:
@@ -286,6 +291,104 @@ class TelegramCommandListener:
                 time.sleep(3.0)
 
         logger.info("Listener perintah Telegram berhenti dengan bersih.")
+
+    def poll_once(self, max_initial_age_seconds: int = 900) -> list[str]:
+        """Memeriksa inbox perintah Telegram satu kali (cocok untuk GitHub Actions / Cron).
+
+        - Menggunakan `offset` tersimpan agar perintah lama tidak pernah dibalas dua kali.
+        - Jika perintah analisis (`/start`, `/on`, `/analisa`) dikirim berulang dalam
+          satu batch 5 menit, analisis hanya dijalankan sekali agar tidak spam.
+        """
+        if not self.config.telegram_bot_token:
+            logger.warning("TELEGRAM_BOT_TOKEN kosong; melewati pengecekan inbox Telegram.")
+            return []
+
+        url = f"https://api.telegram.org/bot{self.config.telegram_bot_token}/getUpdates"
+        params: dict[str, Any] = {
+            "timeout": 0,
+            "allowed_updates": json.dumps(["message"]),
+        }
+        is_first_run = self._offset is None
+        if self._offset is not None:
+            params["offset"] = self._offset
+
+        try:
+            resp = requests.get(url, params=params, timeout=15)
+            data = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            safe_err = str(exc).replace(self.config.telegram_bot_token, "***")
+            logger.warning("Gagal mengambil inbox Telegram (poll_once): %s", safe_err)
+            return []
+
+        if not resp.ok or not data.get("ok", False):
+            raw_desc = data.get("description", f"HTTP {resp.status_code}")
+            safe_desc = str(raw_desc).replace(self.config.telegram_bot_token, "***")
+            logger.warning("getUpdates (poll_once) error: %s", safe_desc)
+            return []
+
+        updates = data.get("result", [])
+        if not updates:
+            return []
+
+        now_ts = time.time()
+        actions: list[str] = []
+        analyzed_in_batch = False
+        max_update_id: int | None = None
+
+        for update in updates:
+            uid = update.get("update_id")
+            if uid is not None:
+                uid_int = int(uid)
+                if max_update_id is None or uid_int > max_update_id:
+                    max_update_id = uid_int
+
+            msg = update.get("message")
+            if not isinstance(msg, dict):
+                continue
+
+            # Pada run pertama tanpa offset tersimpan, abaikan pesan terlalu lama (>15 menit)
+            if is_first_run:
+                msg_date = msg.get("date")
+                if isinstance(msg_date, (int, float)) and (now_ts - float(msg_date)) > max_initial_age_seconds:
+                    continue
+
+            chat = msg.get("chat") or {}
+            chat_id = chat.get("id")
+            text = msg.get("text", "")
+            if chat_id is None or not text:
+                continue
+
+            str_chat_id = str(chat_id).strip()
+            cmd = self._normalize_command(str(text))
+
+            # Cegah duplikasi pemanggilan Gemini dalam satu batch 5 menit
+            if cmd in {"start", "on", "analisa", "analisis", "now", "scan", "cek"} and analyzed_in_batch:
+                if str_chat_id in self.allowed_chat_ids and cmd in {"start", "on"}:
+                    self.set_enabled(True, updated_by=str_chat_id)
+                actions.append("DEDUP_SKIPPED")
+                continue
+
+            try:
+                action = self.handle_incoming_message(str_chat_id, str(text))
+                actions.append(action)
+                if action in {"ON_AND_ANALYZE", "ANALYZE_NOW"}:
+                    analyzed_in_batch = True
+            except Exception as exc:  # noqa: BLE001
+                safe_err = str(exc).replace(self.config.telegram_bot_token, "***")
+                logger.exception(
+                    "Gagal memproses perintah poll_once dari chat_id=%s: %s",
+                    str_chat_id,
+                    safe_err,
+                )
+
+        if max_update_id is not None:
+            with self._state_lock:
+                self._offset = max_update_id + 1
+                self._save_control_state(updated_by="poll_once")
+
+        if actions:
+            logger.info("Hasil pengecekan inbox Telegram (poll_once): %s", actions)
+        return actions
 
     def start(self) -> None:
         """Menjalankan listener Telegram di background thread."""

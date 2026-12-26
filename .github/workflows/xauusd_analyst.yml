@@ -38,10 +38,12 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
-      - name: Pulihkan & simpan state anti-spam antar-run
+      - name: Pulihkan & simpan state anti-spam serta kontrol Telegram antar-run
         uses: actions/cache@v4
         with:
-          path: logs/sent_signals_state.json
+          path: |
+            logs/sent_signals_state.json
+            logs/bot_control_state.json
           key: xauusd-analyst-state-${{ github.run_id }}
           restore-keys: |
             xauusd-analyst-state-
@@ -75,14 +77,15 @@ jobs:
           MAX_SPREAD_POINTS_JSON: '{"XAUUSD": 50.0}'
           COOLDOWN_MINUTES: "0"
           COOLDOWN_STATE_FILE: logs/sent_signals_state.json
-          ENABLE_TELEGRAM_COMMANDS: "false"
+          CONTROL_STATE_FILE: logs/bot_control_state.json
+          ENABLE_TELEGRAM_COMMANDS: "true"
           SEND_ONLY_VALID_SIGNALS: "true"
           LOG_FILE: logs/analyst.log
           LOG_LEVEL: INFO
         run: |
           mkdir -p logs
           if [ "${{ github.event.inputs.force }}" = "true" ]; then
-            python main.py --once --force
+            python main.py --once --check-commands --force
           else
-            python main.py --once
+            python main.py --once --check-commands
           fi
