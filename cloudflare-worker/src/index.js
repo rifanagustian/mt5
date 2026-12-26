@@ -79,11 +79,48 @@ async function sendTelegramMessage(env, chatId, htmlText) {
       disable_web_page_preview: true,
     }),
   });
-  if (!resp.ok) {
-    const body = await resp.text();
-    console.error("Telegram sendMessage failed:", resp.status, body.slice(0, 200));
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch {
+    data = null;
   }
-  return resp.ok;
+  if (!resp.ok || !data || !data.ok) {
+    console.error("Telegram sendMessage failed:", resp.status);
+    return null;
+  }
+  return data.result && data.result.message_id ? data.result.message_id : null;
+}
+
+async function sendTypingAction(env, chatId) {
+  const url = `${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/sendChatAction`;
+  try {
+    await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: String(chatId), action: "typing" }),
+    });
+  } catch {
+    // Abaikan error minor indikator mengetik
+  }
+}
+
+async function deleteTelegramMessage(env, chatId, messageId) {
+  if (!chatId || !messageId) return false;
+  const url = `${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/deleteMessage`;
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: String(chatId),
+        message_id: Number(messageId),
+      }),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
 }
 
 async function getWorkflowState(env) {
@@ -121,18 +158,20 @@ async function setWorkflowEnabled(env, enable) {
   return true;
 }
 
-async function dispatchWorkflow(env, force = false) {
+async function dispatchWorkflow(env, force = false, loadingChatId = "", loadingMessageId = "") {
   const { owner, repo, workflowFile, ref } = getRepoConfig(env);
   const url = `${GITHUB_API_BASE}/repos/${owner}/${repo}/actions/workflows/${workflowFile}/dispatches`;
+  const inputs = {
+    force: force ? "true" : "false",
+  };
+  if (loadingChatId && loadingMessageId) {
+    inputs.loading_chat_id = String(loadingChatId);
+    inputs.loading_message_id = String(loadingMessageId);
+  }
   const resp = await fetch(url, {
     method: "POST",
     headers: githubHeaders(env),
-    body: JSON.stringify({
-      ref,
-      inputs: {
-        force: force ? "true" : "false",
-      },
-    }),
+    body: JSON.stringify({ ref, inputs }),
   });
   if (!resp.ok && resp.status !== 204) {
     const errText = await resp.text();
@@ -157,29 +196,33 @@ async function handleTelegramUpdate(update, env) {
   const cmd = normalizeCommand(msg.text);
   if (!cmd) return;
 
+  let loadingMsgId = null;
   try {
     if (cmd === "start" || cmd === "on") {
-      await sendTelegramMessage(
+      await sendTypingAction(env, chatId);
+      loadingMsgId = await sendTelegramMessage(
         env,
         chatId,
-        "✅ <b>Sistem Analisis XAU/USD &amp; BTC/USD AKTIF (ON 24/7)!</b>\n" +
-          "⏳ Memicu analisa <b>H4/H1 → M5 (S&amp;R + S&amp;D)</b> sekarang...\n" +
-          "<i>Laporan akan masuk ke kedua akun dalam ±20–40 detik.</i>"
+        "⏳ <b>Loading...</b>\n" +
+          "✅ Sistem <b>XAU/USD &amp; BTC/USD</b> AKTIF (ON 24/7).\n" +
+          "Sedang menganalisis <b>H4/H1 → M5 (S&amp;R + S&amp;D)</b>...\n" +
+          "<i>Pesan loading ini akan otomatis terhapus saat sinyal terkirim.</i>"
       );
       await setWorkflowEnabled(env, true);
-      await dispatchWorkflow(env, true);
+      await dispatchWorkflow(env, true, chatId, loadingMsgId ? String(loadingMsgId) : "");
       return;
     }
 
     if (["analisa", "analisis", "now", "scan", "cek"].includes(cmd)) {
-      await sendTelegramMessage(
+      await sendTypingAction(env, chatId);
+      loadingMsgId = await sendTelegramMessage(
         env,
         chatId,
-        "⏳ <b>Permintaan analisa diterima!</b>\n" +
-          "Sedang menjalankan analisa <b>XAU/USD &amp; BTC/USD (H4/H1 → M5 S&amp;R + S&amp;D)</b>...\n" +
-          "<i>Hasil akan dikirim ke kedua akun dalam ±20–40 detik.</i>"
+        "⏳ <b>Loading...</b>\n" +
+          "Sedang menganalisis <b>XAU/USD &amp; BTC/USD (H4/H1 → M5 S&amp;R + S&amp;D)</b>...\n" +
+          "<i>Pesan loading ini akan otomatis terhapus saat sinyal terkirim.</i>"
       );
-      await dispatchWorkflow(env, true);
+      await dispatchWorkflow(env, true, chatId, loadingMsgId ? String(loadingMsgId) : "");
       return;
     }
 
@@ -224,6 +267,9 @@ async function handleTelegramUpdate(update, env) {
     }
   } catch (err) {
     console.error("Command handling error:", err && err.message ? err.message : err);
+    if (loadingMsgId) {
+      await deleteTelegramMessage(env, chatId, loadingMsgId);
+    }
     await sendTelegramMessage(
       env,
       chatId,

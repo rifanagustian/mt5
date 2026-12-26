@@ -13,6 +13,16 @@ on:
         options:
           - "false"
           - "true"
+      loading_chat_id:
+        description: "Opsional: Chat ID pesan loading yang akan dihapus otomatis setelah sinyal terkirim"
+        required: false
+        default: ""
+        type: string
+      loading_message_id:
+        description: "Opsional: Message ID pesan loading yang akan dihapus otomatis setelah sinyal terkirim"
+        required: false
+        default: ""
+        type: string
 
   # Cadangan (backup) berjalan 24/7 (termasuk akhir pekan untuk BTC/USD)
   schedule:
@@ -81,6 +91,8 @@ jobs:
           CONTROL_STATE_FILE: logs/bot_control_state.json
           ENABLE_TELEGRAM_COMMANDS: "false"
           SEND_ONLY_VALID_SIGNALS: "true"
+          LOADING_CHAT_ID: ${{ github.event.inputs.loading_chat_id }}
+          LOADING_MESSAGE_ID: ${{ github.event.inputs.loading_message_id }}
           LOG_FILE: logs/analyst.log
           LOG_LEVEL: INFO
         run: |

@@ -155,22 +155,30 @@ class TelegramCommandListener:
         if cmd in {"start", "on"}:
             self.set_enabled(True, updated_by=str_chat_id)
             logger.info("Perintah '%s' diterima dari chat_id=%s -> Sistem ON + analisa langsung.", cmd, str_chat_id)
-            self.notifier.send_text(
+            loading_msg_id = self.notifier.send_text_with_id(
                 str_chat_id,
-                "✅ <b>Sistem Analisis XAUUSD AKTIF (ON 24/7)!</b>\n"
-                "⏳ Sedang mengambil data H4, H1, &amp; M5 (S&amp;R + S&amp;D) dan "
-                "menjalankan analisis Gemini sekarang...",
+                "⏳ <b>Loading...</b>\n"
+                "Sistem AKTIF (ON 24/7). Sedang menganalisis pasar <b>(H4/H1 → M5 S&amp;R + S&amp;D)</b>...",
             )
-            self.on_analyze_now(str_chat_id)
+            try:
+                self.on_analyze_now(str_chat_id)
+            finally:
+                if loading_msg_id is not None:
+                    self.notifier.delete_message(str_chat_id, loading_msg_id)
             return "ON_AND_ANALYZE"
 
         if cmd in {"analisa", "analisis", "now", "scan", "cek"}:
             logger.info("Perintah '%s' diterima dari chat_id=%s -> Analisa on-demand.", cmd, str_chat_id)
-            self.notifier.send_text(
+            loading_msg_id = self.notifier.send_text_with_id(
                 str_chat_id,
-                "⏳ Sedang menganalisis <b>XAUUSD (H4/H1 → M5 S&amp;R + S&amp;D)</b> terkini...",
+                "⏳ <b>Loading...</b>\n"
+                "Sedang menganalisis pasar <b>(H4/H1 → M5 S&amp;R + S&amp;D)</b>...",
             )
-            self.on_analyze_now(str_chat_id)
+            try:
+                self.on_analyze_now(str_chat_id)
+            finally:
+                if loading_msg_id is not None:
+                    self.notifier.delete_message(str_chat_id, loading_msg_id)
             return "ANALYZE_NOW"
 
         if cmd in {"off", "stop", "pause"}:

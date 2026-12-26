@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 from pathlib import Path
 import signal
 import sys
@@ -106,6 +107,18 @@ def parse_args() -> argparse.Namespace:
         "--check-commands",
         action="store_true",
         help="Periksa inbox perintah Telegram sekali sebelum siklus --once (untuk GitHub Actions/Cron).",
+    )
+    parser.add_argument(
+        "--delete-chat-id",
+        type=str,
+        default=None,
+        help="Chat ID pesan loading sementara yang akan dihapus otomatis setelah sinyal terkirim.",
+    )
+    parser.add_argument(
+        "--delete-message-id",
+        type=str,
+        default=None,
+        help="Message ID pesan loading sementara yang akan dihapus otomatis setelah sinyal terkirim.",
     )
     parser.add_argument(
         "--interval",
@@ -377,6 +390,16 @@ def main() -> int:
                 logger.info(
                     "Siklus otomatis dilewati karena status sistem sedang OFF (/off)."
                 )
+
+            # Hapus otomatis pesan loading dari Cloudflare Worker setelah hasil analisis terkirim
+            loading_chat_id = (
+                args.delete_chat_id or os.getenv("LOADING_CHAT_ID", "")
+            ).strip()
+            loading_msg_id = (
+                args.delete_message_id or os.getenv("LOADING_MESSAGE_ID", "")
+            ).strip()
+            if loading_chat_id and loading_msg_id and not args.dry_run:
+                notifier.delete_message(loading_chat_id, loading_msg_id)
             return 0
 
         # Jalankan listener perintah Telegram real-time 24/7 di background thread

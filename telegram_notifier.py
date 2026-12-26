@@ -317,8 +317,8 @@ class TelegramNotifier:
 
         return message
 
-    def send_text(self, chat_id: str, html_text: str) -> bool:
-        """Mengirim pesan teks HTML singkat ke satu Chat ID (untuk balasan perintah)."""
+    def send_text_with_id(self, chat_id: str, html_text: str) -> int | None:
+        """Mengirim pesan teks HTML singkat dan mengembalikan `message_id` Telegram."""
         if not self.config.telegram_bot_token:
             raise ValueError("TELEGRAM_BOT_TOKEN wajib diisi di file .env.")
 
@@ -338,14 +338,15 @@ class TelegramNotifier:
                     resp_json = {"ok": False, "description": response.text}
 
                 if response.ok and resp_json.get("ok", False):
-                    return True
+                    msg_id = resp_json.get("result", {}).get("message_id")
+                    return int(msg_id) if msg_id is not None else None
 
                 raw_desc = resp_json.get("description", f"HTTP {response.status_code}")
                 safe_desc = str(raw_desc).replace(self.config.telegram_bot_token, "***")
                 logger.warning(
                     "Gagal mengirim pesan teks ke chat_id=%s: %s", chat_id, safe_desc
                 )
-                return False
+                return None
             except requests.RequestException as exc:
                 safe_err = str(exc).replace(self.config.telegram_bot_token, "***")
                 if attempt < self.max_retries:
@@ -354,6 +355,62 @@ class TelegramNotifier:
                 logger.warning(
                     "Error jaringan saat mengirim teks ke chat_id=%s: %s",
                     chat_id,
+                    safe_err,
+                )
+                return None
+        return None
+
+    def send_text(self, chat_id: str, html_text: str) -> bool:
+        """Mengirim pesan teks HTML singkat ke satu Chat ID (untuk balasan perintah)."""
+        return self.send_text_with_id(chat_id, html_text) is not None
+
+    def delete_message(self, chat_id: str, message_id: int | str) -> bool:
+        """Menghapus pesan Telegram (mis. pesan loading sementara) secara otomatis."""
+        if not self.config.telegram_bot_token or not chat_id or not message_id:
+            return False
+        try:
+            numeric_msg_id = int(str(message_id).strip())
+        except ValueError:
+            return False
+
+        url = f"https://api.telegram.org/bot{self.config.telegram_bot_token}/deleteMessage"
+        payload = {
+            "chat_id": str(chat_id).strip(),
+            "message_id": numeric_msg_id,
+        }
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = requests.post(url, json=payload, timeout=self.timeout_seconds)
+                try:
+                    resp_json = response.json()
+                except ValueError:
+                    resp_json = {"ok": False, "description": response.text}
+
+                if response.ok and resp_json.get("ok", False):
+                    logger.info(
+                        "Pesan loading message_id=%s di chat_id=%s berhasil dihapus otomatis.",
+                        numeric_msg_id,
+                        chat_id,
+                    )
+                    return True
+
+                raw_desc = resp_json.get("description", f"HTTP {response.status_code}")
+                safe_desc = str(raw_desc).replace(self.config.telegram_bot_token, "***")
+                logger.debug(
+                    "Gagal menghapus message_id=%s di chat_id=%s: %s",
+                    numeric_msg_id,
+                    chat_id,
+                    safe_desc,
+                )
+                return False
+            except requests.RequestException as exc:
+                safe_err = str(exc).replace(self.config.telegram_bot_token, "***")
+                if attempt < self.max_retries:
+                    time.sleep(0.8 * (attempt + 1))
+                    continue
+                logger.debug(
+                    "Error jaringan saat menghapus message_id=%s: %s",
+                    numeric_msg_id,
                     safe_err,
                 )
                 return False

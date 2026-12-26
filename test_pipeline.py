@@ -408,9 +408,17 @@ def main() -> int:
 
         with patch.object(
             ctrl_notifier,
+            "send_text_with_id",
+            side_effect=lambda cid, txt: sent_texts.append((cid, txt)) or 777,
+        ), patch.object(
+            ctrl_notifier,
             "send_text",
             side_effect=lambda cid, txt: sent_texts.append((cid, txt)) or True,
-        ):
+        ), patch.object(
+            ctrl_notifier,
+            "delete_message",
+            return_value=True,
+        ) as mock_del:
             listener = TelegramCommandListener(
                 config=ctrl_cfg,
                 notifier=ctrl_notifier,
@@ -429,23 +437,36 @@ def main() -> int:
             assert listener.handle_incoming_message("111111111", "/off") == "OFF"
             assert listener.is_enabled is False
 
-            # /start mengaktifkan lagi + langsung trigger analisa
+            # /start mengaktifkan lagi + langsung trigger analisa + hapus loading otomatis
             assert listener.handle_incoming_message("111111111", "/start") == "ON_AND_ANALYZE"
             assert listener.is_enabled is True
             assert triggered_calls == ["111111111"]
+            assert mock_del.call_count == 1
 
             # 'on' tanpa garis miring juga didukung
             assert listener.handle_incoming_message("222222222", "on") == "ON_AND_ANALYZE"
             assert triggered_calls == ["111111111", "222222222"]
+            assert mock_del.call_count == 2
 
-            # /analisa langsung trigger analisa on-demand
+            # /analisa langsung trigger analisa on-demand + hapus loading otomatis
             assert listener.handle_incoming_message("111111111", "/analisa") == "ANALYZE_NOW"
             assert len(triggered_calls) == 3
+            assert mock_del.call_count == 3
 
             # /status hanya kirim ringkasan status
             assert listener.handle_incoming_message("222222222", "/status") == "STATUS"
             assert len(triggered_calls) == 3
             assert any("STATUS SISTEM ANALISIS PASAR" in txt for _, txt in sent_texts)
+
+            # Uji delete_message TelegramNotifier secara langsung
+            del_ok_resp = MagicMock(ok=True, status_code=200)
+            del_ok_resp.json.return_value = {"ok": True, "result": True}
+            with patch("telegram_notifier.requests.post", return_value=del_ok_resp) as mock_del_http:
+                assert multi_notifier.delete_message("111111111", "9876") is True
+                assert mock_del_http.call_args.kwargs["json"] == {
+                    "chat_id": "111111111",
+                    "message_id": 9876,
+                }
 
             # Uji poll_once (mode GitHub Actions): deduplikasi & persistensi offset
             poll_triggered: list[str] = []
@@ -493,7 +514,9 @@ def main() -> int:
                     },
                 ],
             }
-            with patch.object(poll_notifier, "send_text", return_value=True), patch(
+            with patch.object(poll_notifier, "send_text_with_id", return_value=888), patch.object(
+                poll_notifier, "delete_message", return_value=True
+            ), patch(
                 "telegram_bot_controller.requests.get", return_value=fake_updates_resp
             ):
                 actions = poll_listener.poll_once()
