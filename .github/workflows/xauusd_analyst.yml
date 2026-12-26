@@ -1,0 +1,88 @@
+name: XAUUSD Analyst 24/7 (H4/H1 -> M5 S&R + S&D)
+
+on:
+  # Berjalan otomatis setiap 5 menit pada hari pasar buka (Senin - Jumat, UTC)
+  schedule:
+    - cron: "*/5 * * * 1-5"
+
+  # Memungkinkan pengujian manual langsung dari tab Actions di GitHub
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Paksa kirim analisa ke Telegram meski candle M5 belum berubah / NO_TRADE"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+# Cegah dua eksekusi berjalan bersamaan
+concurrency:
+  group: xauusd-mtf-analyst
+  cancel-in-progress: false
+
+jobs:
+  analyze-xauusd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repositori
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12 dengan cache pip
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Pulihkan & simpan state anti-spam antar-run
+        uses: actions/cache@v4
+        with:
+          path: logs/sent_signals_state.json
+          key: xauusd-analyst-state-${{ github.run_id }}
+          restore-keys: |
+            xauusd-analyst-state-
+
+      - name: Instal dependensi Python
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Jalankan analisa XAUUSD (H4/H1 -> M5 S&R + S&D)
+        env:
+          # Rahasia diambil aman dari GitHub Repository Secrets
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+          # Konfigurasi strategi XAUUSD MTF
+          GEMINI_MODEL: gemini-3.5-flash-lite
+          GEMINI_TEMPERATURE: "0.2"
+          DATA_SOURCE: yfinance
+          TRADING_PAIRS: XAUUSD
+          TIMEFRAMES: H4,H1,M5
+          TREND_TIMEFRAMES: H4,H1
+          ENTRY_TIMEFRAME: M5
+          CANDLE_COUNT: "200"
+          MIN_CONFIDENCE_SCORE: "65"
+          MIN_TP1_PIPS: "100.0"
+          MAX_SAFE_TP_PIPS: "300.0"
+          MAX_SL_PIPS: "100.0"
+          RECOMMENDED_LOT_SIZE: "0.10"
+          MAX_SPREAD_POINTS_JSON: '{"XAUUSD": 50.0}'
+          COOLDOWN_MINUTES: "0"
+          COOLDOWN_STATE_FILE: logs/sent_signals_state.json
+          ENABLE_TELEGRAM_COMMANDS: "false"
+          SEND_ONLY_VALID_SIGNALS: "true"
+          LOG_FILE: logs/analyst.log
+          LOG_LEVEL: INFO
+        run: |
+          mkdir -p logs
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then
+            python main.py --once --force
+          else
+            python main.py --once
+          fi

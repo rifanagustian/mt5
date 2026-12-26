@@ -1,0 +1,390 @@
+"""Orkestrator utama 24/7 `mt5-gemini-telegram-analyst` (H4/H1 -> M5 S&R + S&D).
+
+Fitur utama:
+1. Listener perintah Telegram real-time 24/7 (`telegram_bot_controller.py`):
+   - `/start` atau `/on`  -> aktifkan pemantauan otomatis & LANGSUNG analisa XAUUSD
+   - `/analisa`           -> jalankan analisa on-demand saat itu juga
+   - `/off`               -> jeda pengiriman otomatis (bot tetap siaga 24/7)
+   - `/status`            -> tampilkan status sistem, target pips, & candle terakhir
+2. Pemantauan pasar kontinu 24/7 (default cek setiap 30 detik):
+   - Mengambil 200 candle H4, H1, dan M5 secara read-only
+   - Begitu terbentuk candle M5 baru (dan status ON), langsung memanggil Gemini API
+     + guardrail risiko/pips lalu mengirim laporan ke seluruh Chat ID terdaftar
+   - Anti-spam pra-LLM melewati panggilan Gemini saat candle M5 belum berubah
+     sehingga aman berjalan setiap waktu tanpa memboroskan kuota API
+
+Contoh penggunaan:
+    python main.py                  # Jalankan mode 24/7 penuh + perintah Telegram
+    python main.py --once --force   # Jalankan 1 siklus sekarang lalu keluar
+    python main.py --poll-seconds 30
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+import signal
+import sys
+import threading
+import time
+from typing import Any
+
+from config import AppConfig, ConfigValidationError, load_config
+from feature_engine import FeatureEngine
+from gemini_analyst import GeminiAnalyst
+from mt5_fetcher import MT5Fetcher
+from telegram_bot_controller import TelegramCommandListener
+from telegram_notifier import TelegramNotifier
+
+# Event global untuk menghentikan loop & listener secara rapi (SIGINT/SIGTERM)
+_SHUTDOWN_EVENT = threading.Event()
+
+
+def setup_logging(log_file: str, log_level: str) -> logging.Logger:
+    """Mengatur logging ke console dan file berotasi."""
+    numeric_level = getattr(logging, log_level.upper(), logging.INFO)
+    log_path = Path(log_file)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(numeric_level)
+    root_logger.handlers.clear()
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setLevel(numeric_level)
+    stream_handler.setFormatter(formatter)
+    root_logger.addHandler(stream_handler)
+
+    file_handler = RotatingFileHandler(
+        log_path,
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(numeric_level)
+    file_handler.setFormatter(formatter)
+    root_logger.addHandler(file_handler)
+
+    return logging.getLogger("main")
+
+
+def _register_signal_handlers(logger: logging.Logger) -> None:
+    """Mendaftarkan penangkap sinyal Ctrl+C / SIGTERM agar shutdown bersih."""
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        logger.info("Sinyal berhenti diterima (%s). Menutup aplikasi...", signum)
+        _SHUTDOWN_EVENT.set()
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_signal)
+
+
+def parse_args() -> argparse.Namespace:
+    """Mendefinisikan argumen baris perintah (CLI)."""
+    parser = argparse.ArgumentParser(
+        description="Analisis Top-Down XAUUSD 24/7 (H4/H1 -> M5 S&R+S&D) + Kontrol Telegram."
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Jalankan satu siklus analisis lalu keluar.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Paksa analisis & kirim Telegram meski candle M5 belum berubah.",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=None,
+        help="Override interval scheduler dalam menit (mengatur poll = interval*60 detik).",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=int,
+        default=None,
+        help="Override interval cek candle M5 dalam detik (minimal 5 detik, default 30).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Jalankan analisis tanpa mengirim pesan live ke Telegram.",
+    )
+    parser.add_argument(
+        "--csv-fallback",
+        action="store_true",
+        help="Paksa pembacaan data pasar dari file CSV lokal.",
+    )
+    return parser.parse_args()
+
+
+def run_analysis_cycle(
+    config: AppConfig,
+    fetcher: MT5Fetcher,
+    feature_engine: FeatureEngine,
+    analyst: GeminiAnalyst,
+    notifier: TelegramNotifier,
+    dry_run: bool,
+    logger: logging.Logger,
+    force: bool = False,
+    target_chat_ids: list[str] | None = None,
+    update_state: bool = True,
+    analysis_lock: threading.Lock | None = None,
+) -> dict[str, int]:
+    """Menjalankan satu siklus Top-Down Multi-Timeframe (H4/H1 -> M5) per pair."""
+    stats = {"processed": 0, "sent": 0, "skipped": 0, "errors": 0}
+    start_time = time.monotonic()
+
+    lock = analysis_lock or threading.Lock()
+    with lock:
+        logger.info(
+            "Memulai siklus MTF | Pairs=%s | Tren=%s | Entry=%s | Sumber=%s | DryRun=%s | Force=%s",
+            config.pairs,
+            config.trend_timeframes,
+            config.entry_timeframe,
+            fetcher.active_source,
+            dry_run,
+            force,
+        )
+
+        for pair in config.pairs:
+            if _SHUTDOWN_EVENT.is_set():
+                logger.info("Siklus dihentikan lebih awal karena sinyal shutdown.")
+                return stats
+
+            try:
+                max_spread = config.get_max_spread_points(pair)
+
+                # 1. Ambil data H4, H1 (tren mayor) dan M5 (eksekusi entry)
+                h4_raw = fetcher.fetch_ohlcv(pair, "H4", config.candle_count)
+                h1_raw = fetcher.fetch_ohlcv(pair, "H1", config.candle_count)
+                m5_raw = fetcher.fetch_ohlcv(pair, config.entry_timeframe, config.candle_count)
+
+                # 2. Ekstrak indikator + S&R + S&D di ketiga timeframe
+                h4_feat = feature_engine.compute(h4_raw, max_spread_points=max_spread)
+                h1_feat = feature_engine.compute(h1_raw, max_spread_points=max_spread)
+                m5_feat = feature_engine.compute(m5_raw, max_spread_points=max_spread)
+
+                mtf_summary = feature_engine.build_mtf_summary(
+                    h4=h4_feat,
+                    h1=h1_feat,
+                    m5=m5_feat,
+                    min_tp1_pips=config.min_tp1_pips,
+                    max_safe_tp_pips=config.max_safe_tp_pips,
+                    max_sl_pips=config.max_sl_pips,
+                )
+
+                # 3. Cek anti-spam pra-LLM agar hemat kuota Gemini jika candle M5 sama
+                if not force:
+                    allowed, skip_reason = notifier.should_process_candle(
+                        pair, mtf_summary.timeframe_label, mtf_summary.last_candle_time
+                    )
+                    if not allowed:
+                        stats["skipped"] += 1
+                        logger.debug(
+                            "Melewati panggilan Gemini untuk %s (%s): %s",
+                            pair,
+                            mtf_summary.timeframe_label,
+                            skip_reason,
+                        )
+                        continue
+
+                # 4. Analisis Multi-Timeframe via Gemini API + Guardrail Pips/Risiko
+                result = analyst.analyze_mtf(mtf_summary)
+
+                # Mode otomatis 24/7: jika SEND_ONLY_VALID_SIGNALS=true dan hasilnya
+                # NO_TRADE / WAIT, catat candle saja tanpa spam Telegram
+                if (
+                    not force
+                    and config.send_only_valid_signals
+                    and result.guardrail_triggered
+                ):
+                    if update_state:
+                        notifier.record_sent(result)
+                    stats["processed"] += 1
+                    stats["skipped"] += 1
+                    logger.info(
+                        "Hasil %s (%s) = NO_TRADE / WAIT; tidak dikirim otomatis "
+                        "(SEND_ONLY_VALID_SIGNALS=true).",
+                        pair,
+                        mtf_summary.timeframe_label,
+                    )
+                    continue
+
+                # 5. Kirim laporan ke penerima Telegram (semua ID atau peminta perintah)
+                send_outcome = notifier.send_analysis(
+                    result,
+                    dry_run=dry_run,
+                    force=force,
+                    target_chat_ids=target_chat_ids,
+                    update_state=update_state,
+                )
+
+                stats["processed"] += 1
+                if send_outcome.get("sent"):
+                    stats["sent"] += 1
+                elif send_outcome.get("skipped"):
+                    stats["skipped"] += 1
+
+                if dry_run and send_outcome.get("message"):
+                    logger.info(
+                        "Preview pesan MTF [%s]:\n%s",
+                        pair,
+                        send_outcome["message"],
+                    )
+            except Exception as exc:  # noqa: BLE001
+                stats["errors"] += 1
+                logger.exception(
+                    "Terjadi kesalahan saat memproses siklus MTF %s: %s",
+                    pair,
+                    exc,
+                )
+
+    elapsed = time.monotonic() - start_time
+    logger.info(
+        "Siklus MTF selesai dalam %.2f detik | Diproses=%d | Terkirim=%d | Dilewati=%d | Error=%d",
+        elapsed,
+        stats["processed"],
+        stats["sent"],
+        stats["skipped"],
+        stats["errors"],
+    )
+    return stats
+
+
+def main() -> int:
+    """Titik masuk utama aplikasi."""
+    args = parse_args()
+
+    try:
+        config = load_config(require_live_credentials=not args.dry_run)
+    except ConfigValidationError as exc:
+        print(f"[ERROR KONFIGURASI]\n{exc}", file=sys.stderr)
+        return 1
+
+    if args.csv_fallback:
+        config.force_csv_fallback = True
+    if args.interval is not None:
+        if args.interval < 1:
+            print("[ERROR] Argumen --interval minimal 1 menit.", file=sys.stderr)
+            return 1
+        config.schedule_interval_minutes = args.interval
+        config.poll_interval_seconds = args.interval * 60
+    if args.poll_seconds is not None:
+        if args.poll_seconds < 5:
+            print("[ERROR] Argumen --poll-seconds minimal 5 detik.", file=sys.stderr)
+            return 1
+        config.poll_interval_seconds = args.poll_seconds
+
+    logger = setup_logging(config.log_file, config.log_level)
+    _register_signal_handlers(logger)
+
+    logger.info("Memulai mt5-gemini-telegram-analyst | Config=%s", config.redacted_summary())
+
+    fetcher = MT5Fetcher(config)
+    feature_engine = FeatureEngine()
+    analyst = GeminiAnalyst(config)
+    notifier = TelegramNotifier(config)
+    analysis_lock = threading.Lock()
+    controller: TelegramCommandListener | None = None
+
+    try:
+        fetcher.connect()
+
+        if args.once:
+            run_analysis_cycle(
+                config=config,
+                fetcher=fetcher,
+                feature_engine=feature_engine,
+                analyst=analyst,
+                notifier=notifier,
+                dry_run=args.dry_run,
+                logger=logger,
+                force=args.force,
+                analysis_lock=analysis_lock,
+            )
+            return 0
+
+        # Callback on-demand ketika user mengirim /start, /on, atau /analisa di Telegram
+        # Hasil analisis langsung dikirim ke seluruh penerima Telegram terdaftar
+        def _handle_analyze_now(_reply_chat_id: str) -> None:
+            run_analysis_cycle(
+                config=config,
+                fetcher=fetcher,
+                feature_engine=feature_engine,
+                analyst=analyst,
+                notifier=notifier,
+                dry_run=args.dry_run,
+                logger=logger,
+                force=True,
+                target_chat_ids=None,
+                update_state=False,
+                analysis_lock=analysis_lock,
+            )
+
+        def _get_status_info() -> dict[str, Any]:
+            state_key = notifier._state_key(config.pairs[0], "H4/H1 -> M5")
+            last_candle = notifier._state.get(state_key, {}).get("last_candle_time", "-")
+            return {
+                "source": fetcher.active_source,
+                "last_candle_time": last_candle,
+            }
+
+        # Jalankan listener perintah Telegram real-time 24/7 di background thread
+        if config.enable_telegram_commands and not args.dry_run:
+            controller = TelegramCommandListener(
+                config=config,
+                notifier=notifier,
+                on_analyze_now=_handle_analyze_now,
+                get_status_info=_get_status_info,
+                shutdown_event=_SHUTDOWN_EVENT,
+            )
+            controller.start()
+
+        poll_seconds = config.poll_interval_seconds
+        logger.info(
+            "Monitor pasar 24/7 aktif (cek candle setiap %d detik | perintah Telegram real-time: %s). "
+            "Tekan Ctrl+C untuk berhenti.",
+            poll_seconds,
+            "AKTIF" if controller is not None else "NONAKTIF",
+        )
+
+        while not _SHUTDOWN_EVENT.is_set():
+            is_active = controller.is_enabled if controller is not None else True
+            if is_active:
+                run_analysis_cycle(
+                    config=config,
+                    fetcher=fetcher,
+                    feature_engine=feature_engine,
+                    analyst=analyst,
+                    notifier=notifier,
+                    dry_run=args.dry_run,
+                    logger=logger,
+                    force=False,
+                    analysis_lock=analysis_lock,
+                )
+            else:
+                logger.debug("Pemantauan otomatis dijeda (OFF); menunggu perintah /on atau /start.")
+
+            if _SHUTDOWN_EVENT.wait(timeout=poll_seconds):
+                break
+    finally:
+        if controller is not None:
+            controller.stop()
+        fetcher.disconnect()
+        logger.info("Aplikasi berhenti dengan bersih.")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

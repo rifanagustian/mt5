@@ -1,0 +1,30 @@
+# Kredensial dan variabel lingkungan rahasia
+.env
+.env.*
+!.env.example
+
+# Cache dan artefak Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Log runtime & state anti-spam
+logs/
+*.log
+
+# Data CSV lokal sementara / ekspor pasar
+data/*.csv
+
+# Cache testing & IDE
+.pytest_cache/
+.vscode/
+.idea/
