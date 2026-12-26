@@ -1,11 +1,8 @@
 name: XAUUSD Analyst 24/7 (H4/H1 -> M5 S&R + S&D)
 
 on:
-  # Berjalan otomatis setiap 5 menit, 24/7 setiap hari (termasuk cek perintah Telegram)
-  schedule:
-    - cron: "*/5 * * * *"
-
-  # Memungkinkan pengujian manual langsung dari tab Actions di GitHub
+  # Pemicu utama: dipanggil tepat setiap 5 menit oleh Cloudflare Worker Cron
+  # dan instan (< 1 detik) saat Anda mengirim /start, /on, atau /analisa di Telegram
   workflow_dispatch:
     inputs:
       force:
@@ -16,6 +13,10 @@ on:
         options:
           - "false"
           - "true"
+
+  # Cadangan (backup) jika Cloudflare Worker belum diaktifkan
+  schedule:
+    - cron: "*/15 * * * 1-5"
 
 # Cegah dua eksekusi berjalan bersamaan
 concurrency:
@@ -78,14 +79,14 @@ jobs:
           COOLDOWN_MINUTES: "0"
           COOLDOWN_STATE_FILE: logs/sent_signals_state.json
           CONTROL_STATE_FILE: logs/bot_control_state.json
-          ENABLE_TELEGRAM_COMMANDS: "true"
+          ENABLE_TELEGRAM_COMMANDS: "false"
           SEND_ONLY_VALID_SIGNALS: "true"
           LOG_FILE: logs/analyst.log
           LOG_LEVEL: INFO
         run: |
           mkdir -p logs
           if [ "${{ github.event.inputs.force }}" = "true" ]; then
-            python main.py --once --check-commands --force
+            python main.py --once --force
           else
-            python main.py --once --check-commands
+            python main.py --once
           fi

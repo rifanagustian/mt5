@@ -1,0 +1,51 @@
+# Cloudflare Worker Gateway (100% Gratis, 24/7, Respon `/start` < 1 Detik)
+
+Worker ini menghubungkan **Telegram Bot** secara real-time (`< 1 detik`) dengan **GitHub Actions** (`rifanagustian/mt5`), sekaligus menjalankan **Cron Trigger tepat setiap 5 menit (Senin–Jumat)** yang jauh lebih andal dibanding cron bawaan GitHub.
+
+## Cara Pasang (Tanpa Install Apa Pun — Langsung Lewat Dashboard Cloudflare)
+
+### 1. Buat GitHub Fine-Grained Personal Access Token (`GITHUB_TOKEN`)
+1. Buka **GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
+2. **Repository access:** pilih **Only select repositories** → pilih **`rifanagustian/mt5`**.
+3. **Permissions → Repository permissions:**
+   - **Actions:** pilih **Read and write**
+   - *(Metadata otomatis Read-only)*
+4. Klik **Generate token** lalu salin tokennya (simpan baik-baik).
+
+### 2. Deploy Worker di Cloudflare (Gratis)
+1. Login ke [dash.cloudflare.com](https://dash.cloudflare.com) → menu kiri pilih **Workers & Pages** → **Create** → **Create Worker**.
+2. Beri nama misal `xauusd-telegram-bot` → klik **Deploy**.
+3. Klik **Edit code**, hapus isi contohnya, lalu **salin seluruh isi file `src/index.js`** dan klik **Deploy**.
+
+### 3. Tambahkan Environment Variables & Secrets di Cloudflare Worker
+Buka Worker Anda → tab **Settings** → **Variables and Secrets** → tambahkan:
+
+**Plaintext Variables:**
+- `GITHUB_OWNER` = `rifanagustian`
+- `GITHUB_REPO` = `mt5`
+- `GITHUB_WORKFLOW_FILE` = `xauusd_analyst.yml`
+- `GITHUB_REF` = `main`
+
+**Secrets (klik Encrypt):**
+- `TELEGRAM_BOT_TOKEN` = token `@mt5_trader_bot` Anda
+- `TELEGRAM_CHAT_ID` = daftar Chat ID Anda dipisahkan koma (contoh: `123456789,987654321`)
+- `GITHUB_TOKEN` = token GitHub dari Langkah 1
+- `TELEGRAM_WEBHOOK_SECRET` = buat kata sandi acak sendiri (misal `RahasiaXau2026Aman`)
+
+### 4. Pasang Cron Trigger (Agar Jalan Tepat Tiap 5 Menit)
+Buka Worker Anda → tab **Settings** → **Trigger Events** → **Cron Triggers** → **Add Cron Trigger**:
+- Isi: `*/5 * * * 1-5` → klik **Add Trigger**.
+
+### 5. Hubungkan Telegram Webhook ke URL Worker Anda
+Buka PowerShell atau browser (ganti `<TOKEN_BOT>`, `<NAMA_WORKER>.<SUBDOMAIN>.workers.dev`, dan `<SECRET_WEBHOOK>`):
+
+```powershell
+curl.exe -4 "https://api.telegram.org/bot<TOKEN_BOT>/setWebhook?url=https://<NAMA_WORKER>.<SUBDOMAIN>.workers.dev/webhook&secret_token=<SECRET_WEBHOOK>"
+```
+
+Jika muncul `{"ok":true,"result":true,"description":"Webhook was set"}`, selesai!
+
+---
+
+## Cara Pakai di Telegram
+Sekarang kirim **`/start`**, **`/on`**, **`/analisa`**, **`/off`**, atau **`/status`** ke `@mt5_trader_bot` — bot langsung membalas dalam **`< 1 detik`** dan hasil analisis Gemini masuk dalam ±20–40 detik!
