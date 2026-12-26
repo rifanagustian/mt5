@@ -3,10 +3,9 @@ main = "src/index.js"
 compatibility_date = "2026-12-01"
 
 # Cloudflare Cron Trigger (100% gratis, tepat waktu):
-# Memicu analisa XAU/USD setiap 5 menit pada Senin-Jumat (saat pasar emas buka).
-# Perintah Telegram (/start, /on, /off, /analisa, /status) tetap aktif 24/7 termasuk akhir pekan!
+# Memicu analisa XAU/USD & BTC/USD setiap 5 menit 24/7 (termasuk akhir pekan untuk BTC/USD).
 [triggers]
-crons = ["*/5 * * * 1-5"]
+crons = ["*/5 * * * *"]
 
 [vars]
 GITHUB_OWNER = "rifanagustian"

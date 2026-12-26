@@ -30,7 +30,7 @@ import pandas as pd
 import requests
 
 from config import AppConfig, load_config
-from feature_engine import FeatureEngine
+from feature_engine import FeatureEngine, infer_pip_size
 from gemini_analyst import GeminiAnalyst, validate_mtf_analysis_payload
 from mt5_fetcher import MT5Fetcher
 from telegram_bot_controller import TelegramCommandListener
@@ -257,6 +257,7 @@ def main() -> int:
         )
 
         assert mtf.pip_size == 0.10
+        assert infer_pip_size("BTCUSD", 0.01, 2) == 1.0
         assert len(m5_feat.support_zones) + len(m5_feat.resistance_zones) >= 1
         assert len(m5_feat.demand_zones) + len(m5_feat.supply_zones) >= 1
         print(

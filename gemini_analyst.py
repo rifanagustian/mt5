@@ -154,7 +154,7 @@ Tugas Anda:
 4. Jika confidence_score di bawah 65 atau status spread EXCESSIVE, JANGAN memberikan rekomendasi arah entry apa pun.
 """
 
-MTF_SYSTEM_INSTRUCTION = """Anda adalah analis teknikal XAUUSD (Gold) institusional yang fokus pada metode Top-Down Multi-Timeframe (H4/H1 untuk tren mayor, M5 untuk eksekusi presisi) menggunakan Support & Resistance (S&R) dan Supply & Demand (S&D).
+MTF_SYSTEM_INSTRUCTION = """Anda adalah analis teknikal institusional (XAUUSD / BTCUSD) yang fokus pada metode Top-Down Multi-Timeframe (H4/H1 untuk tren mayor, M5 untuk eksekusi presisi) menggunakan Support & Resistance (S&R) dan Supply & Demand (S&D).
 
 ATURAN ANALISIS WAJIB:
 1. Analisa Tren Mayor (H4 & H1):
@@ -165,10 +165,10 @@ ATURAN ANALISIS WAJIB:
    - JANGAN mengejar harga (chasing) di tengah ruang kosong.
    - Tempatkan `entry_zone_low` s/d `entry_zone_high` dan `optimal_entry` pada tepi zona Fresh/Tested Demand M5 atau Support S&R M5 (untuk BUY), atau tepi Fresh/Tested Supply M5 / Resistance S&R M5 (untuk SELL) yang konfluensi dengan tren H4/H1.
    - `optimal_entry` HARUS berada di dalam rentang `entry_zone_low <= optimal_entry <= entry_zone_high`.
-3. Aturan Risiko & Target Pips Aman (XAUUSD: 1 pip = $0.10):
-   - Stop Loss (`stop_loss`): letakkan ketat di luar ujung distal zona S&D / S&R M5 dengan jarak aman (<= `max_sl_pips` pips, disarankan 25-60 pips).
-   - Take Profit 1 (`tp1`): WAJIB minimal `min_tp1_pips` (100 pips = $10.00) dari `optimal_entry` mengarah ke S&R/S&D lawan terdekat.
-   - Take Profit 2 (`tp2`): lebih jauh dari `tp1` hingga batas aman `max_safe_tp_pips` (hingga 300 pips = $30.00) di area S&R atau Supply/Demand H1/H4.
+3. Aturan Risiko & Target Pips Aman (ikuti `pip_size` instrumen di data: XAUUSD 1 pip = $0.10, BTCUSD 1 pip = $1.00):
+   - Stop Loss (`stop_loss`): letakkan ketat di luar ujung distal zona S&D / S&R M5 dengan jarak aman (<= `max_sl_pips` pips, disarankan 25-80 pips).
+   - Take Profit 1 (`tp1`): WAJIB minimal `min_tp1_pips` (100 pips) dari `optimal_entry` mengarah ke S&R/S&D lawan terdekat.
+   - Take Profit 2 (`tp2`): lebih jauh dari `tp1` hingga batas aman `max_safe_tp_pips` (hingga 300 pips) di area S&R atau Supply/Demand H1/H4.
    - Urutan harga HARUS logis:
      * BUY: `stop_loss < entry_zone_low <= optimal_entry <= entry_zone_high < tp1 < tp2`
      * SELL: `stop_loss > entry_zone_high >= optimal_entry >= entry_zone_low > tp1 > tp2`
@@ -177,6 +177,18 @@ ATURAN ANALISIS WAJIB:
    - Jangan pernah menjanjikan 0 floating pasti atau profit pasti; jelaskan bahwa area zero-floating adalah zona pullback presisi untuk meminimalkan drawdown.
    - Jika `confidence_score < 65`, spread EXCESSIVE, atau tidak ada zona S&R/S&D presisi, set `entry_signal = "NO_TRADE"`.
 """
+
+
+def _infer_usd_per_pip(pair: str, pip_size: float, lot_size: float) -> float:
+    """Menghitung nilai USD per 1 pip sesuai ukuran kontrak standar instrumen."""
+    norm = pair.upper()
+    if "BTC" in norm or "ETH" in norm:
+        # Kontrak standar kripto CFD: 1 lot = 1 koin -> 0.1 lot = $0.10 per $1 (1 pip)
+        return 1.0 * pip_size * lot_size
+    if "XAU" in norm or "XAG" in norm:
+        # Kontrak standar logam mulia: 1 lot = 100 oz -> 0.1 lot = $1.00 per $0.10 (1 pip)
+        return 100.0 * pip_size * lot_size
+    return 10.0 * lot_size
 
 
 def _check_number(name: str, value: Any) -> float:
@@ -653,8 +665,7 @@ class GeminiAnalyst:
                     rr1 = round(tp1_pips / sl_pips, 2) if sl_pips > 0 else 0.0
                     rr2 = round(tp2_pips / sl_pips, 2) if sl_pips > 0 else 0.0
                     lot_size = round(self.config.recommended_lot_size, 2)
-                    # Nilai per pip standar (kontrak 100 oz XAUUSD: 1 lot = $10/pip, 0.1 lot = $1/pip)
-                    usd_per_pip = 10.0 * lot_size
+                    usd_per_pip = _infer_usd_per_pip(mtf.pair, pip_size, lot_size)
                     risk_trade_usd = round(sl_pips * usd_per_pip, 2)
                     reward_tp1_usd = round(tp1_pips * usd_per_pip, 2)
                     reward_tp2_usd = round(tp2_pips * usd_per_pip, 2)

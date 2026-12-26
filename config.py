@@ -104,7 +104,7 @@ def _is_valid_chat_id(chat_id: str) -> bool:
 
 def _parse_spread_map(value: str | None) -> dict[str, float]:
     """Mem-parsing JSON batas spread per pair menjadi dictionary ter-normalisasi."""
-    default_map = {"XAUUSD": 50.0}
+    default_map = {"XAUUSD": 50.0, "BTCUSD": 100.0}
     if value is None or value.strip() == "":
         return default_map
     try:
@@ -218,13 +218,13 @@ class AppConfig:
     telegram_chat_ids: list[str] = field(default_factory=list)
 
     # Pengaturan instrumen dan timeframe (Top-Down: H4/H1 tren -> M5 entry)
-    pairs: list[str] = field(default_factory=lambda: ["XAUUSD"])
+    pairs: list[str] = field(default_factory=lambda: ["XAUUSD", "BTCUSD"])
     timeframes: list[str] = field(default_factory=lambda: ["H4", "H1", "M5"])
     trend_timeframes: list[str] = field(default_factory=lambda: ["H4", "H1"])
     entry_timeframe: str = "M5"
     candle_count: int = 200
 
-    # Guardrail keyakinan, batas spread, lot & target pips aman (XAUUSD: 1 pip = $0.10)
+    # Guardrail keyakinan, batas spread, lot & target pips aman (XAUUSD: 1 pip = $0.10, BTCUSD: $1.00)
     min_confidence_score: int = 65
     min_tp1_pips: float = 100.0
     max_safe_tp_pips: float = 300.0
@@ -232,7 +232,7 @@ class AppConfig:
     recommended_lot_size: float = 0.10
     default_max_spread_points: float = 30.0
     max_spread_points_map: dict[str, float] = field(
-        default_factory=lambda: {"XAUUSD": 50.0}
+        default_factory=lambda: {"XAUUSD": 50.0, "BTCUSD": 100.0}
     )
 
     # Penjadwalan, polling real-time, dan anti-spam
@@ -479,7 +479,7 @@ def load_config(
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=",".join(parsed_chat_ids),
         telegram_chat_ids=parsed_chat_ids,
-        pairs=_parse_list(os.getenv("TRADING_PAIRS"), ["XAUUSD"]),
+        pairs=_parse_list(os.getenv("TRADING_PAIRS"), ["XAUUSD", "BTCUSD"]),
         timeframes=_parse_list(os.getenv("TIMEFRAMES"), ["H4", "H1", "M5"]),
         trend_timeframes=_parse_list(os.getenv("TREND_TIMEFRAMES"), ["H4", "H1"]),
         entry_timeframe=(

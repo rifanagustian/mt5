@@ -14,9 +14,9 @@ on:
           - "false"
           - "true"
 
-  # Cadangan (backup) jika Cloudflare Worker belum diaktifkan
+  # Cadangan (backup) berjalan 24/7 (termasuk akhir pekan untuk BTC/USD)
   schedule:
-    - cron: "*/15 * * * 1-5"
+    - cron: "*/15 * * * *"
 
 # Cegah dua eksekusi berjalan bersamaan
 concurrency:
@@ -65,7 +65,7 @@ jobs:
           GEMINI_MODEL: gemini-3.5-flash-lite
           GEMINI_TEMPERATURE: "0.2"
           DATA_SOURCE: yfinance
-          TRADING_PAIRS: XAUUSD
+          TRADING_PAIRS: XAUUSD,BTCUSD
           TIMEFRAMES: H4,H1,M5
           TREND_TIMEFRAMES: H4,H1
           ENTRY_TIMEFRAME: M5
@@ -75,7 +75,7 @@ jobs:
           MAX_SAFE_TP_PIPS: "300.0"
           MAX_SL_PIPS: "100.0"
           RECOMMENDED_LOT_SIZE: "0.10"
-          MAX_SPREAD_POINTS_JSON: '{"XAUUSD": 50.0}'
+          MAX_SPREAD_POINTS_JSON: '{"XAUUSD": 50.0, "BTCUSD": 100.0}'
           COOLDOWN_MINUTES: "0"
           COOLDOWN_STATE_FILE: logs/sent_signals_state.json
           CONTROL_STATE_FILE: logs/bot_control_state.json

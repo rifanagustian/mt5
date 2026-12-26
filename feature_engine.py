@@ -27,11 +27,14 @@ def infer_pip_size(pair: str, point: float, digits: int) -> float:
     """Menentukan ukuran 1 pip untuk konversi pips <-> harga instrumen.
 
     Konvensi standar:
+    - BTCUSD / ETHUSD: 1 pip = $1.00 (100 pips = $100.00)
     - XAUUSD / XAGUSD (digits=2, point=0.01): 1 pip = 0.10 (10 points -> 100 pips = $10.00)
     - Pasangan JPY (digits=3, point=0.001): 1 pip = 0.01
     - Forex mayor 5 digit (point=0.00001): 1 pip = 0.0001
     """
     normalized = pair.upper()
+    if "BTC" in normalized or "ETH" in normalized:
+        return 1.0
     if "XAU" in normalized or "XAG" in normalized:
         return 0.10
     if "JPY" in normalized:

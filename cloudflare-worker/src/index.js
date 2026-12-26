@@ -162,7 +162,7 @@ async function handleTelegramUpdate(update, env) {
       await sendTelegramMessage(
         env,
         chatId,
-        "✅ <b>Sistem Analisis XAU/USD AKTIF (ON 24/7)!</b>\n" +
+        "✅ <b>Sistem Analisis XAU/USD &amp; BTC/USD AKTIF (ON 24/7)!</b>\n" +
           "⏳ Memicu analisa <b>H4/H1 → M5 (S&amp;R + S&amp;D)</b> sekarang...\n" +
           "<i>Laporan akan masuk ke kedua akun dalam ±20–40 detik.</i>"
       );
@@ -176,7 +176,7 @@ async function handleTelegramUpdate(update, env) {
         env,
         chatId,
         "⏳ <b>Permintaan analisa diterima!</b>\n" +
-          "Sedang menjalankan analisa <b>XAU/USD (H4/H1 → M5 S&amp;R + S&amp;D)</b>...\n" +
+          "Sedang menjalankan analisa <b>XAU/USD &amp; BTC/USD (H4/H1 → M5 S&amp;R + S&amp;D)</b>...\n" +
           "<i>Hasil akan dikirim ke kedua akun dalam ±20–40 detik.</i>"
       );
       await dispatchWorkflow(env, true);
@@ -212,8 +212,8 @@ async function handleTelegramUpdate(update, env) {
         "🤖 <b>STATUS BOT XAU/USD (Cloudflare + GitHub 24/7)</b>\n" +
           "━━━━━━━━━━━━━━━━━━\n" +
           `⚡ <b>Status:</b> ${badge}\n` +
-          "🥇 <b>Pair:</b> <code>XAU/USD</code> (H4/H1 Tren → M5 S&amp;R + S&amp;D)\n" +
-          "⏱️ <b>Jadwal Otomatis:</b> Setiap 5 menit (Senin–Jumat via Cloudflare Cron)\n" +
+          "🥇 <b>Pair:</b> <code>XAU/USD, BTC/USD</code> (H4/H1 Tren → M5 S&amp;R + S&amp;D)\n" +
+          "⏱️ <b>Jadwal Otomatis:</b> Setiap 5 menit (24/7 via Cloudflare Cron)\n" +
           `📊 <b>Run Terakhir:</b> <code>${escapeHtml(runInfo)}</code>\n\n` +
           "<b>Perintah Instan (&lt; 1 detik):</b>\n" +
           "• <code>/start</code> atau <code>/on</code> — Aktifkan 24/7 &amp; langsung analisa\n" +
