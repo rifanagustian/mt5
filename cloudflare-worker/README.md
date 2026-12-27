@@ -34,9 +34,14 @@ Buka Worker Anda → tab **Settings** → **Variables and Secrets** → tambahka
 - `STOCKITY_CHAT_ID` = Chat ID khusus pemilik untuk `/stockity` *(privat — tidak masuk ke penerima lain)*
 - `TELEGRAM_WEBHOOK_SECRET` = opsional (kosongkan jika webhook didaftarkan tanpa secret token)
 
-### 4. Pasang Cron Trigger (Agar Jalan Tepat Tiap 5 Menit)
-Buka Worker Anda → tab **Settings** → **Trigger Events** → **Cron Triggers** → **Add Cron Trigger**:
-- Isi: `*/5 * * * 1-5` → klik **Add Trigger**.
+### 4. Pasang Cron Trigger & KV Namespace (Opsional untuk Auto-Pantau Stockity 10 Menit)
+1. **Cron Trigger** (**Settings → Trigger Events → Cron Triggers → Add Cron Trigger**):
+   - Isi: `*/5 * * * *` → klik **Add Trigger**.
+2. **KV Namespace untuk Auto-Pantau Stockity (agar bot otomatis kirim sinyal begitu pasar aman setelah jeda 10 menit):**
+   - Buka menu kiri Cloudflare: **Storage & Databases → Workers KV → Create a namespace** → beri nama `STOCKITY_STATE`.
+   - Kembali ke Worker `xauusd-telegram-bot` → **Settings → Bindings → Add → KV Namespace**:
+     - **Variable name:** `STOCKITY_STATE`
+     - **KV namespace:** pilih `STOCKITY_STATE` → **Save & Deploy**.
 
 ### 5. Hubungkan Telegram Webhook ke URL Worker Anda
 Buka PowerShell atau browser (ganti `<TOKEN_BOT>`, `<NAMA_WORKER>.<SUBDOMAIN>.workers.dev`, dan `<SECRET_WEBHOOK>`):

@@ -30,7 +30,7 @@ const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1/models";
 const STOCKITY_RESPONSE_SCHEMA = {
   type: "OBJECT",
   properties: {
-    signal: { type: "STRING", enum: ["BUY", "SELL"] },
+    signal: { type: "STRING", enum: ["BUY", "SELL", "WAIT"] },
     confidence_score: { type: "INTEGER" },
     expiry_minutes: { type: "INTEGER" },
     entry_zone: { type: "STRING" },
@@ -68,15 +68,14 @@ const CRYPTO_PAIR_MAP = {
   dogeusd: { display: "DOGE/USD", binance: "DOGEUSDT", kraken: "XDGUSD", yahoo: "DOGE-USD", digits: 5 },
 };
 
-const STOCKITY_SYSTEM_INSTRUCTION = `Anda adalah analis cepat Crypto untuk Stockity (chart 1m, kedaluwarsa 5 menit) berbasis Area Support & Resistance (S&R) serta Supply & Demand (S&D).
+const STOCKITY_SYSTEM_INSTRUCTION = `Anda adalah analis cepat Crypto untuk Stockity (chart 1m, kedaluwarsa 5 menit) berbasis Area Support & Resistance (S&R) serta Supply & Demand (S&D) yang sangat disiplin menjaga modal agar menghindari kekalahan.
 
 ATURAN WAJIB:
-1. Selalu pilih arah kecenderungan terkuat antara "BUY" (NAIK) atau "SELL" (TURUN) berdasarkan posisi harga terhadap Area Support/Resistance 1m & 5m, arah tren EMA 9/21/50, dan RSI 14.
-2. Jika harga dekat/menyentuh Area Support kuat + ada tanda pantulan/oversold -> signal = "BUY" dengan confidence_score tinggi (65-90).
-3. Jika harga dekat/menyentuh Area Resistance kuat + ada tanda penolakan/overbought -> signal = "SELL" dengan confidence_score tinggi (65-90).
-4. Jika kondisi pasar masih kurang jelas/sideways di tengah-tengah, tetap pilih arah bias terdekat ("BUY" atau "SELL"), namun WAJIB berikan confidence_score di bawah 65 (misal 45-60) sebagai tanda hati-hati.
-5. Set expiry_minutes = 5 (sesuai kedaluwarsa 5 menit di Stockity).
-6. Tulis entry_reason SANGAT SINGKAT (1-2 kalimat padat dalam Bahasa Indonesia), langsung sebutkan alasan support/resistance (contoh: "Harga menyentuh area Support 49150-49180 dengan pantulan candle 1m & RSI rendah.").`;
+1. Jika harga dekat/menyentuh Area Support kuat + pantulan jelas + tren M5/M15 mendukung (tidak terjepit Resistance terlalu dekat) -> signal = "BUY" dengan confidence_score 65-90.
+2. Jika harga dekat/menyentuh Area Resistance kuat + penolakan jelas + tren M5/M15 mendukung (tidak terjepit Support terlalu dekat) -> signal = "SELL" dengan confidence_score 65-90.
+3. Jika pasar sideways/choppy, harga terjepit sempit antara Support dan Resistance, tren M15/M5 konflik, atau sinyal lemah/jelek -> WAJIB set signal = "WAIT" dan confidence_score di bawah 65 (misal 40-62) agar pengguna TIDAK entry dan menghindari kekalahan.
+4. Set expiry_minutes = 5 (sesuai kedaluwarsa 5 menit di Stockity).
+5. Tulis entry_reason SANGAT SINGKAT (1-2 kalimat padat dalam Bahasa Indonesia), jelaskan dengan jujur alasan Support/Resistance atau kenapa kondisi masih berisiko.`;
 
 function parseIdSet(raw) {
   if (!raw) return new Set();
@@ -588,12 +587,23 @@ async function callGeminiStockity(env, summaryObj) {
   throw new Error(lastErr || "Gagal menghubungi Gemini API.");
 }
 
+const STOCKITY_MIN_SAFE_SCORE = 65;
+const STOCKITY_COOLDOWN_MINUTES = 10;
+const STOCKITY_WATCH_TTL_MINUTES = 60;
+const STOCKITY_WATCH_KV_KEY = "stockity_auto_watch";
+
 function formatWibTime(dateObj) {
   // Konversi ke WIB (UTC+7) -> "HH:MM WIB"
   const wib = new Date(dateObj.getTime() + 7 * 60 * 60 * 1000);
   const hh = String(wib.getUTCHours()).padStart(2, "0");
   const mm = String(wib.getUTCMinutes()).padStart(2, "0");
   return `${hh}:${mm} WIB`;
+}
+
+export function isStockitySignalSafe(analysis) {
+  const score = Math.max(0, Math.min(100, Number((analysis && analysis.confidence_score) || 0)));
+  const rawSig = String((analysis && analysis.signal) || "WAIT").toUpperCase();
+  return score >= STOCKITY_MIN_SAFE_SCORE && (rawSig === "BUY" || rawSig === "NAIK" || rawSig === "SELL" || rawSig === "TURUN");
 }
 
 export function formatStockityMessage(
@@ -603,32 +613,24 @@ export function formatStockityMessage(
   m1,
   feedSource,
   elapsedSec,
-  asset = CRYPTO_PAIR_MAP.btc
+  asset = CRYPTO_PAIR_MAP.btc,
+  options = {}
 ) {
   const digits = asset.digits || 2;
   const pairLabel = asset.display || "BTC/USD";
   const score = Math.max(0, Math.min(100, Number(analysis.confidence_score || 0)));
-  const rawSig = String(analysis.signal || "").toUpperCase();
-  let signal = rawSig === "SELL" || rawSig === "TURUN" ? "SELL" : "BUY";
-  if (rawSig !== "BUY" && rawSig !== "NAIK" && rawSig !== "SELL" && rawSig !== "TURUN") {
-    // Fallback deterministik dari posisi harga vs EMA 21 M1
-    signal = m1.current_price >= m1.ema_21 ? "BUY" : "SELL";
-  }
+  const rawSig = String(analysis.signal || "WAIT").toUpperCase();
+  const isSafe = isStockitySignalSafe(analysis);
+  const isAutoAlert = Boolean(options.isAutoAlert);
+  const hasAutoWatch = Boolean(options.hasAutoWatch);
 
   const expiry = 5;
-  const now = new Date();
+  const now = options.now ? new Date(options.now) : new Date();
   const nextMinute = new Date(Math.ceil(now.getTime() / 60000) * 60000);
   const entryTimeWib = formatWibTime(nextMinute);
-
-  const signalLine =
-    signal === "BUY"
-      ? `🟢 <b>PILIHAN: BUY (NAIK)</b> — <b>${expiry} mnt</b>`
-      : `🔴 <b>PILIHAN: SELL (TURUN)</b> — <b>${expiry} mnt</b>`;
-
-  const strengthLine =
-    score >= 65
-      ? `✅ <b>Kekuatan:</b> KUAT (${score}/100)`
-      : `⚠️ <b>Kekuatan:</b> LEMAH / HATI-HATI (${score}/100 — lebih aman tunggu dekat S&amp;R)`;
+  const waitUntilWib = formatWibTime(
+    new Date(now.getTime() + STOCKITY_COOLDOWN_MINUTES * 60 * 1000)
+  );
 
   const supportList =
     Array.isArray(analysis.support_areas) && analysis.support_areas.length
@@ -649,12 +651,44 @@ export function formatStockityMessage(
   const supStr = supportList.length ? supportList.slice(0, 2).join(" | ") : "-";
   const resStr = resistanceList.length ? resistanceList.slice(0, 2).join(" | ") : "-";
 
+  // Skenario 1: Sinyal JELEK / LEMAH (< 65 atau WAIT) -> Larang BUY/SELL + tahan 10 menit!
+  if (!isSafe) {
+    const autoWatchNote = hasAutoWatch
+      ? `\n\n🔔 <b>Auto-Pantau AKTIF:</b> Bot akan otomatis cek ulang setelah <code>${waitUntilWib}</code> dan langsung mengirim sinyal BUY/SELL ketika kondisi sudah <b>AMAN (skor ≥ ${STOCKITY_MIN_SAFE_SCORE})</b>.`
+      : `\n\nℹ️ <i>Aktifkan KV <code>STOCKITY_STATE</code> di Cloudflare agar bot otomatis mengirim sinyal begitu kondisi sudah aman setelah ${waitUntilWib}.</i>`;
+
+    return (
+      `⚡ <b>STOCKITY CRYPTO — ${escapeHtml(pairLabel)} (1m | Exp ${expiry} mnt)</b>\n` +
+      `--------------------------\n\n` +
+      `⛔ <b>JANGAN BUY MAUPUN SELL!</b>\n` +
+      `⏳ <b>Tahan Entry Sampai:</b> <code>${waitUntilWib}</code> (${STOCKITY_COOLDOWN_MINUTES} menit ke depan)\n` +
+      `⚠️ <b>Kondisi Sinyal:</b> JELEK / BERISIKO (Skor ${score}/100 — minimal aman ${STOCKITY_MIN_SAFE_SCORE})\n\n` +
+      `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(digits)}</code>\n` +
+      `🧱 <b>Area Support:</b> <code>${escapeHtml(supStr)}</code>\n` +
+      `🚧 <b>Area Resistance:</b> <code>${escapeHtml(resStr)}</code>\n\n` +
+      `💡 <b>Alasan:</b> ${escapeHtml(analysis.entry_reason || "Kondisi pasar belum aman / masih rawan false signal.")}` +
+      `${autoWatchNote}\n\n` +
+      `<i>⚠️ Edukasi/read-only (aset crypto real ${escapeHtml(pairLabel)}, bukan Crypto IDX). ${elapsedSec.toFixed(1)}s.</i>`
+    );
+  }
+
+  // Skenario 2: Sinyal AMAN & KUAT (skor >= 65) -> Tampilkan BUY/SELL + Jam Entry WIB
+  const signal = rawSig === "SELL" || rawSig === "TURUN" ? "SELL" : "BUY";
+  const signalLine =
+    signal === "BUY"
+      ? `🟢 <b>PILIHAN: BUY (NAIK)</b> — <b>${expiry} mnt</b>`
+      : `🔴 <b>PILIHAN: SELL (TURUN)</b> — <b>${expiry} mnt</b>`;
+  const autoHeader = isAutoAlert
+    ? "🔔 <b>KONDISI SUDAH AMAN — SINYAL OTOMATIS!</b>\n"
+    : "";
+
   return (
+    `${autoHeader}` +
     `⚡ <b>STOCKITY CRYPTO — ${escapeHtml(pairLabel)} (1m | Exp ${expiry} mnt)</b>\n` +
     `--------------------------\n\n` +
     `🕐 <b>Jam Entry:</b> <code>${entryTimeWib}</code>\n` +
     `${signalLine}\n` +
-    `${strengthLine}\n\n` +
+    `✅ <b>Kekuatan:</b> AMAN &amp; KUAT (${score}/100)\n\n` +
     `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(digits)}</code>\n` +
     `🧱 <b>Area Support:</b> <code>${escapeHtml(supStr)}</code>\n` +
     `🚧 <b>Area Resistance:</b> <code>${escapeHtml(resStr)}</code>\n\n` +
@@ -663,41 +697,159 @@ export function formatStockityMessage(
   );
 }
 
-async function handleStockityCommand(chatId, env, asset) {
+async function runStockityAnalysis(env, asset) {
   const startedAt = Date.now();
+  if (!env.GEMINI_API_KEY) {
+    throw new Error("Secret GEMINI_API_KEY belum dipasang di Cloudflare Worker.");
+  }
+
+  const [raw15, raw5, raw1] = await Promise.all([
+    fetchCryptoKlines(asset, "15m", 100),
+    fetchCryptoKlines(asset, "5m", 100),
+    fetchCryptoKlines(asset, "1m", 100),
+  ]);
+
+  const m15 = analyzeTimeframeCandles("M15", raw15.candles, asset.digits);
+  const m5 = analyzeTimeframeCandles("M5", raw5.candles, asset.digits);
+  const m1 = analyzeTimeframeCandles("M1", raw1.candles, asset.digits);
+
+  const payloadForGemini = {
+    pair: asset.display,
+    platform: "Stockity Crypto (1m chart, expiry 5 menit, Real Market)",
+    current_price: m1.current_price,
+    timeframes: { M15: m15, M5: m5, M1: m1 },
+  };
+
+  const analysis = await callGeminiStockity(env, payloadForGemini);
+  const elapsedSec = (Date.now() - startedAt) / 1000;
+  return { analysis, m15, m5, m1, feedSource: raw1.source, elapsedSec };
+}
+
+async function saveStockityWatch(env, chatId, assetKey) {
+  if (!env.STOCKITY_STATE) return false;
+  const nowMs = Date.now();
+  const payload = {
+    active: true,
+    chatId: String(chatId),
+    assetKey: String(assetKey || "btc"),
+    createdAtMs: nowMs,
+    resumeAfterMs: nowMs + STOCKITY_COOLDOWN_MINUTES * 60 * 1000,
+    expiresAtMs: nowMs + STOCKITY_WATCH_TTL_MINUTES * 60 * 1000,
+  };
+  await env.STOCKITY_STATE.put(STOCKITY_WATCH_KV_KEY, JSON.stringify(payload), {
+    expirationTtl: STOCKITY_WATCH_TTL_MINUTES * 60 + 300,
+  });
+  return true;
+}
+
+async function clearStockityWatch(env) {
+  if (!env.STOCKITY_STATE) return;
+  try {
+    await env.STOCKITY_STATE.delete(STOCKITY_WATCH_KV_KEY);
+  } catch {
+    // Abaikan jika kunci sudah terhapus
+  }
+}
+
+async function checkStockityAutoWatch(env) {
+  if (!env.STOCKITY_STATE || !env.GEMINI_API_KEY) return;
+  const raw = await env.STOCKITY_STATE.get(STOCKITY_WATCH_KV_KEY);
+  if (!raw) return;
+
+  let watch;
+  try {
+    watch = JSON.parse(raw);
+  } catch {
+    await clearStockityWatch(env);
+    return;
+  }
+
+  if (!watch || !watch.active || !watch.chatId) return;
+
+  const nowMs = Date.now();
+  // Kedaluwarsa setelah 60 menit jika pasar tetap tidak aman
+  if (watch.expiresAtMs && nowMs > watch.expiresAtMs) {
+    await clearStockityWatch(env);
+    console.log("Stockity auto-watch berakhir setelah 60 menit tanpa sinyal aman.");
+    return;
+  }
+
+  // Wajib tunggu minimal 10 menit sejak peringatan JANGAN BUY/SELL
+  if (watch.resumeAfterMs && nowMs < watch.resumeAfterMs) {
+    console.log("Stockity auto-watch masih dalam masa jeda 10 menit.");
+    return;
+  }
+
+  // Pastikan chatId masih terdaftar di STOCKITY_CHAT_ID
+  const stockityAllowed = parseIdSet(env.STOCKITY_CHAT_ID);
+  if (!stockityAllowed.has(String(watch.chatId))) {
+    await clearStockityWatch(env);
+    return;
+  }
+
+  const asset = CRYPTO_PAIR_MAP[watch.assetKey] || CRYPTO_PAIR_MAP.btc;
+  const { analysis, m15, m5, m1, feedSource, elapsedSec } = await runStockityAnalysis(
+    env,
+    asset
+  );
+
+  if (isStockitySignalSafe(analysis)) {
+    const msg = formatStockityMessage(
+      analysis,
+      m15,
+      m5,
+      m1,
+      feedSource,
+      elapsedSec,
+      asset,
+      { isAutoAlert: true, hasAutoWatch: true }
+    );
+    await sendTelegramMessage(env, watch.chatId, msg);
+    await clearStockityWatch(env);
+    console.log("Stockity auto-watch: sinyal AMAN terkirim otomatis ke", watch.chatId);
+  } else {
+    console.log(
+      "Stockity auto-watch: kondisi masih lemah (skor=" +
+        analysis.confidence_score +
+        "), lanjut pantau diam-diam."
+    );
+  }
+}
+
+async function handleStockityCommand(chatId, env, asset, assetKey = "btc") {
   await sendTypingAction(env, chatId);
   const loadingMsgId = await sendTelegramMessage(
     env,
     chatId,
     `⚡ <b>Loading Stockity ${escapeHtml(asset.display)}...</b>\n` +
-      "Mengambil data real-time 1m/5m/15m &amp; menghitung Area Support/Resistance..."
+      "Mengambil data real-time 1m/5m/15m &amp; mengecek keamanan Area Support/Resistance..."
   );
 
   try {
-    if (!env.GEMINI_API_KEY) {
-      throw new Error("Secret GEMINI_API_KEY belum dipasang di Cloudflare Worker.");
+    const { analysis, m15, m5, m1, feedSource, elapsedSec } = await runStockityAnalysis(
+      env,
+      asset
+    );
+
+    let hasAutoWatch = false;
+    if (!isStockitySignalSafe(analysis)) {
+      // Sinyal jelek -> aktifkan jeda 10 menit & pantauan otomatis jika KV terpasang
+      hasAutoWatch = await saveStockityWatch(env, chatId, assetKey);
+    } else {
+      // Sinyal sudah aman -> bersihkan watch lama jika ada
+      await clearStockityWatch(env);
     }
 
-    const [raw15, raw5, raw1] = await Promise.all([
-      fetchCryptoKlines(asset, "15m", 100),
-      fetchCryptoKlines(asset, "5m", 100),
-      fetchCryptoKlines(asset, "1m", 100),
-    ]);
-
-    const m15 = analyzeTimeframeCandles("M15", raw15.candles, asset.digits);
-    const m5 = analyzeTimeframeCandles("M5", raw5.candles, asset.digits);
-    const m1 = analyzeTimeframeCandles("M1", raw1.candles, asset.digits);
-
-    const payloadForGemini = {
-      pair: asset.display,
-      platform: "Stockity Crypto (1m chart, expiry 5 menit, Real Market)",
-      current_price: m1.current_price,
-      timeframes: { M15: m15, M5: m5, M1: m1 },
-    };
-
-    const analysis = await callGeminiStockity(env, payloadForGemini);
-    const elapsedSec = (Date.now() - startedAt) / 1000;
-    const msg = formatStockityMessage(analysis, m15, m5, m1, raw1.source, elapsedSec, asset);
+    const msg = formatStockityMessage(
+      analysis,
+      m15,
+      m5,
+      m1,
+      feedSource,
+      elapsedSec,
+      asset,
+      { isAutoAlert: false, hasAutoWatch }
+    );
 
     // Kirim HANYA ke chatId pemilik Stockity, lalu langsung hapus pesan loading
     await sendTelegramMessage(env, chatId, msg);
@@ -748,7 +900,8 @@ async function handleTelegramUpdate(update, env) {
       return;
     }
     const asset = resolveCryptoAsset(cmd, msg.text);
-    await handleStockityCommand(chatId, env, asset);
+    const assetKey = Object.keys(CRYPTO_PAIR_MAP).find((k) => CRYPTO_PAIR_MAP[k] === asset) || "btc";
+    await handleStockityCommand(chatId, env, asset, assetKey);
     return;
   }
 
@@ -788,6 +941,9 @@ async function handleTelegramUpdate(update, env) {
 
     if (["off", "stop", "pause"].includes(cmd)) {
       await setWorkflowEnabled(env, false);
+      if (stockityAllowed.has(chatId)) {
+        await clearStockityWatch(env);
+      }
       await sendTelegramMessage(
         env,
         chatId,
@@ -880,6 +1036,14 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       (async () => {
+        // 1. Jalankan pemantauan otomatis Stockity (jika sebelumnya mendapat sinyal jelek & lewat 10 menit)
+        try {
+          await checkStockityAutoWatch(env);
+        } catch (err) {
+          console.error("Stockity auto-watch cron error:", err && err.message ? err.message : err);
+        }
+
+        // 2. Jalankan pemantauan MT5 (XAU/USD & BTC/USD) lewat GitHub Actions jika aktif
         try {
           const wf = await getWorkflowState(env);
           if (wf.state !== "active") {
