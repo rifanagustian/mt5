@@ -51,7 +51,24 @@ const STOCKITY_RESPONSE_SCHEMA = {
   ],
 };
 
-const STOCKITY_SYSTEM_INSTRUCTION = `Anda adalah analis cepat BTC/USD untuk Stockity (chart 1m, kedaluwarsa 5 menit) berbasis Area Support & Resistance (S&R) serta Supply & Demand (S&D).
+const CRYPTO_PAIR_MAP = {
+  btc: { display: "BTC/USD", binance: "BTCUSDT", kraken: "XBTUSD", yahoo: "BTC-USD", digits: 2 },
+  btcusd: { display: "BTC/USD", binance: "BTCUSDT", kraken: "XBTUSD", yahoo: "BTC-USD", digits: 2 },
+  eth: { display: "ETH/USD", binance: "ETHUSDT", kraken: "ETHUSD", yahoo: "ETH-USD", digits: 2 },
+  ethusd: { display: "ETH/USD", binance: "ETHUSDT", kraken: "ETHUSD", yahoo: "ETH-USD", digits: 2 },
+  sol: { display: "SOL/USD", binance: "SOLUSDT", kraken: "SOLUSD", yahoo: "SOL-USD", digits: 2 },
+  solusd: { display: "SOL/USD", binance: "SOLUSDT", kraken: "SOLUSD", yahoo: "SOL-USD", digits: 2 },
+  ltc: { display: "LTC/USD", binance: "LTCUSDT", kraken: "LTCUSD", yahoo: "LTC-USD", digits: 2 },
+  ltcusd: { display: "LTC/USD", binance: "LTCUSDT", kraken: "LTCUSD", yahoo: "LTC-USD", digits: 2 },
+  bnb: { display: "BNB/USD", binance: "BNBUSDT", kraken: null, yahoo: "BNB-USD", digits: 2 },
+  bnbusd: { display: "BNB/USD", binance: "BNBUSDT", kraken: null, yahoo: "BNB-USD", digits: 2 },
+  xrp: { display: "XRP/USD", binance: "XRPUSDT", kraken: "XRPUSD", yahoo: "XRP-USD", digits: 4 },
+  xrpusd: { display: "XRP/USD", binance: "XRPUSDT", kraken: "XRPUSD", yahoo: "XRP-USD", digits: 4 },
+  doge: { display: "DOGE/USD", binance: "DOGEUSDT", kraken: "XDGUSD", yahoo: "DOGE-USD", digits: 5 },
+  dogeusd: { display: "DOGE/USD", binance: "DOGEUSDT", kraken: "XDGUSD", yahoo: "DOGE-USD", digits: 5 },
+};
+
+const STOCKITY_SYSTEM_INSTRUCTION = `Anda adalah analis cepat Crypto untuk Stockity (chart 1m, kedaluwarsa 5 menit) berbasis Area Support & Resistance (S&R) serta Supply & Demand (S&D).
 
 ATURAN WAJIB:
 1. Fokus utama pada AREA SUPPORT dan AREA RESISTANCE terdekat dari chart 1m (dengan konfirmasi 5m/15m).
@@ -88,8 +105,23 @@ function escapeHtml(text) {
     .replace(/>/g, "&gt;");
 }
 
-function round2(num) {
-  return Math.round(Number(num) * 100) / 100;
+function roundPrice(num, digits = 2) {
+  const factor = Math.pow(10, digits);
+  return Math.round(Number(num) * factor) / factor;
+}
+
+function resolveCryptoAsset(cmd, rawText) {
+  if (CRYPTO_PAIR_MAP[cmd]) {
+    return CRYPTO_PAIR_MAP[cmd];
+  }
+  const parts = String(rawText || "").trim().toLowerCase().split(/\s+/);
+  if (parts.length >= 2) {
+    const arg = parts[1].replace(/[^a-z0-9]/g, "");
+    if (CRYPTO_PAIR_MAP[arg]) {
+      return CRYPTO_PAIR_MAP[arg];
+    }
+  }
+  return CRYPTO_PAIR_MAP.btc;
 }
 
 function getRepoConfig(env) {
@@ -224,19 +256,19 @@ async function dispatchWorkflow(env, force = false, loadingChatId = "", loadingM
 }
 
 // ============================================================================
-// ENGINE SUPER CEPAT STOCKITY BTC/USD (Real-Time langsung di Cloudflare Edge)
+// ENGINE SUPER CEPAT STOCKITY CRYPTO (Real-Time langsung di Cloudflare Edge)
 // ============================================================================
 
-async function fetchBtcKlines(interval, limit = 100) {
+async function fetchCryptoKlines(asset, interval, limit = 100) {
   // 1. Primary: Binance Vision (global, real-time, <150ms)
   try {
-    const url = `https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=${interval}&limit=${limit}`;
+    const url = `https://data-api.binance.vision/api/v3/klines?symbol=${asset.binance}&interval=${interval}&limit=${limit}`;
     const resp = await fetch(url, { headers: { "User-Agent": "xauusd-stockity-worker" } });
     if (resp.ok) {
       const rows = await resp.json();
       if (Array.isArray(rows) && rows.length >= 30) {
         return {
-          source: "Binance Real-Time (BTCUSDT)",
+          source: `Binance Real-Time (${asset.binance})`,
           candles: rows.map((r) => ({
             time: new Date(Number(r[0])).toISOString(),
             open: Number(r[1]),
@@ -253,38 +285,40 @@ async function fetchBtcKlines(interval, limit = 100) {
   }
 
   // 2. Fallback 1: Kraken Spot USD (global)
-  try {
-    const krakenInterval = interval === "15m" ? 15 : interval === "5m" ? 5 : 1;
-    const url = `https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=${krakenInterval}`;
-    const resp = await fetch(url, { headers: { "User-Agent": "xauusd-stockity-worker" } });
-    if (resp.ok) {
-      const data = await resp.json();
-      const pairKey = data.result && Object.keys(data.result).find((k) => k !== "last");
-      const rows = pairKey ? data.result[pairKey] : [];
-      if (Array.isArray(rows) && rows.length >= 30) {
-        return {
-          source: "Kraken Real-Time (BTC/USD)",
-          candles: rows.slice(-limit).map((r) => ({
-            time: new Date(Number(r[0]) * 1000).toISOString(),
-            open: Number(r[1]),
-            high: Number(r[2]),
-            low: Number(r[3]),
-            close: Number(r[4]),
-            volume: Number(r[6]),
-          })),
-        };
+  if (asset.kraken) {
+    try {
+      const krakenInterval = interval === "15m" ? 15 : interval === "5m" ? 5 : 1;
+      const url = `https://api.kraken.com/0/public/OHLC?pair=${asset.kraken}&interval=${krakenInterval}`;
+      const resp = await fetch(url, { headers: { "User-Agent": "xauusd-stockity-worker" } });
+      if (resp.ok) {
+        const data = await resp.json();
+        const pairKey = data.result && Object.keys(data.result).find((k) => k !== "last");
+        const rows = pairKey ? data.result[pairKey] : [];
+        if (Array.isArray(rows) && rows.length >= 30) {
+          return {
+            source: `Kraken Real-Time (${asset.display})`,
+            candles: rows.slice(-limit).map((r) => ({
+              time: new Date(Number(r[0]) * 1000).toISOString(),
+              open: Number(r[1]),
+              high: Number(r[2]),
+              low: Number(r[3]),
+              close: Number(r[4]),
+              volume: Number(r[6]),
+            })),
+          };
+        }
       }
+    } catch (err) {
+      console.warn("Kraken fetch failed:", err && err.message ? err.message : err);
     }
-  } catch (err) {
-    console.warn("Kraken fetch failed:", err && err.message ? err.message : err);
   }
 
   // 3. Fallback 2: Yahoo Finance Chart API
   const range = interval === "1m" ? "1d" : "5d";
-  const yfUrl = `https://query1.finance.yahoo.com/v8/finance/chart/BTC-USD?interval=${interval}&range=${range}`;
+  const yfUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${asset.yahoo}?interval=${interval}&range=${range}`;
   const yfResp = await fetch(yfUrl, { headers: { "User-Agent": "Mozilla/5.0" } });
   if (!yfResp.ok) {
-    throw new Error(`Semua feed BTC/USD gagal (Yahoo HTTP ${yfResp.status})`);
+    throw new Error(`Semua feed ${asset.display} gagal (Yahoo HTTP ${yfResp.status})`);
   }
   const yfJson = await yfResp.json();
   const res = yfJson.chart && yfJson.chart.result && yfJson.chart.result[0];
@@ -308,9 +342,9 @@ async function fetchBtcKlines(interval, limit = 100) {
     }
   }
   if (candles.length < 30) {
-    throw new Error(`Data candle BTC/USD ${interval} terlalu sedikit (${candles.length}).`);
+    throw new Error(`Data candle ${asset.display} ${interval} terlalu sedikit (${candles.length}).`);
   }
-  return { source: "Yahoo Finance (BTC-USD)", candles: candles.slice(-limit) };
+  return { source: `Yahoo Finance (${asset.yahoo})`, candles: candles.slice(-limit) };
 }
 
 function calcEma(values, period) {
@@ -366,7 +400,7 @@ function calcAtrSeries(candles, period = 14) {
   return atrs;
 }
 
-function clusterPriceLevels(levels, tolerance) {
+function clusterPriceLevels(levels, tolerance, digits = 2) {
   if (!levels.length) return [];
   const sorted = [...levels].sort((a, b) => a - b);
   const groups = [[sorted[0]]];
@@ -379,23 +413,23 @@ function clusterPriceLevels(levels, tolerance) {
     }
   }
   return groups.map((g) => ({
-    zone_low: round2(Math.min(...g)),
-    zone_high: round2(Math.max(...g)),
-    mid: round2(g.reduce((a, b) => a + b, 0) / g.length),
+    zone_low: roundPrice(Math.min(...g), digits),
+    zone_high: roundPrice(Math.max(...g), digits),
+    mid: roundPrice(g.reduce((a, b) => a + b, 0) / g.length, digits),
     touches: g.length,
   }));
 }
 
-export function analyzeTimeframeCandles(tfLabel, candles) {
+export function analyzeTimeframeCandles(tfLabel, candles, digits = 2) {
   const closes = candles.map((c) => c.close);
   const last = candles[candles.length - 1];
-  const price = round2(last.close);
-  const ema9 = round2(calcEma(closes, 9));
-  const ema21 = round2(calcEma(closes, 21));
-  const ema50 = round2(calcEma(closes, 50));
-  const rsi14 = round2(calcRsi14(closes, 14));
+  const price = roundPrice(last.close, digits);
+  const ema9 = roundPrice(calcEma(closes, 9), digits);
+  const ema21 = roundPrice(calcEma(closes, 21), digits);
+  const ema50 = roundPrice(calcEma(closes, 50), digits);
+  const rsi14 = roundPrice(calcRsi14(closes, 14), 2);
   const atrSeries = calcAtrSeries(candles, 14);
-  const atr14 = round2(atrSeries[atrSeries.length - 1]);
+  const atr14 = roundPrice(atrSeries[atrSeries.length - 1], digits + 1);
 
   let trend = "SIDEWAYS";
   if (price > ema9 && ema9 > ema21 && ema21 > ema50) trend = "STRONG_UPTREND";
@@ -417,8 +451,9 @@ export function analyzeTimeframeCandles(tfLabel, candles) {
     if (isHigh) pivots.push(candles[i].high);
     if (isLow) pivots.push(candles[i].low);
   }
-  const tolerance = Math.max(atr14 * 0.65, 10);
-  const clustered = clusterPriceLevels(pivots, tolerance);
+  const minTol = Math.pow(10, -digits) * 5;
+  const tolerance = Math.max(atr14 * 0.65, minTol);
+  const clustered = clusterPriceLevels(pivots, tolerance, digits);
   const supports = clustered
     .filter((z) => z.mid <= price)
     .sort((a, b) => price - a.mid - (price - b.mid))
@@ -442,14 +477,14 @@ export function analyzeTimeframeCandles(tfLabel, candles) {
 
     const bullMove = Math.max(next1.close - next1.open, next2.close - next1.open);
     if (bullMove >= a * 1.25 && next1.close > base.high) {
-      const zLow = round2(base.low);
-      const zHigh = round2(Math.max(base.open, base.close));
+      const zLow = roundPrice(base.low, digits);
+      const zHigh = roundPrice(Math.max(base.open, base.close), digits);
       const future = candles.slice(i + 2);
       if (!future.some((fc) => fc.close < zLow) && zLow <= price) {
         const tested = future.some((fc) => fc.low <= zHigh);
         demandZones.push({
           zone_low: zLow,
-          zone_high: zHigh > zLow ? zHigh : round2(base.high),
+          zone_high: zHigh > zLow ? zHigh : roundPrice(base.high, digits),
           status: tested ? "TESTED" : "FRESH",
           tf: tfLabel,
         });
@@ -458,13 +493,13 @@ export function analyzeTimeframeCandles(tfLabel, candles) {
 
     const bearMove = Math.max(next1.open - next1.close, next1.open - next2.close);
     if (bearMove >= a * 1.25 && next1.close < base.low) {
-      const zHigh = round2(base.high);
-      const zLow = round2(Math.min(base.open, base.close));
+      const zHigh = roundPrice(base.high, digits);
+      const zLow = roundPrice(Math.min(base.open, base.close), digits);
       const future = candles.slice(i + 2);
       if (!future.some((fc) => fc.close > zHigh) && zHigh >= price) {
         const tested = future.some((fc) => fc.high >= zLow);
         supplyZones.push({
-          zone_low: zLow < zHigh ? zLow : round2(base.low),
+          zone_low: zLow < zHigh ? zLow : roundPrice(base.low, digits),
           zone_high: zHigh,
           status: tested ? "TESTED" : "FRESH",
           tf: tfLabel,
@@ -499,10 +534,10 @@ export function analyzeTimeframeCandles(tfLabel, candles) {
     demand_zones: demandZones.slice(0, 2),
     supply_zones: supplyZones.slice(0, 2),
     recent_5_candles: candles.slice(-5).map((c) => ({
-      o: round2(c.open),
-      h: round2(c.high),
-      l: round2(c.low),
-      c: round2(c.close),
+      o: roundPrice(c.open, digits),
+      h: roundPrice(c.high, digits),
+      l: roundPrice(c.low, digits),
+      c: roundPrice(c.close, digits),
     })),
   };
 }
@@ -561,7 +596,17 @@ function formatWibTime(dateObj) {
   return `${hh}:${mm} WIB`;
 }
 
-export function formatStockityMessage(analysis, m15, m5, m1, feedSource, elapsedSec) {
+export function formatStockityMessage(
+  analysis,
+  m15,
+  m5,
+  m1,
+  feedSource,
+  elapsedSec,
+  asset = CRYPTO_PAIR_MAP.btc
+) {
+  const digits = asset.digits || 2;
+  const pairLabel = asset.display || "BTC/USD";
   const score = Math.max(0, Math.min(100, Number(analysis.confidence_score || 0)));
   let signal = String(analysis.signal || "WAIT").toUpperCase();
   if (!["NAIK", "TURUN", "WAIT"].includes(signal) || score < 65) {
@@ -569,7 +614,6 @@ export function formatStockityMessage(analysis, m15, m5, m1, feedSource, elapsed
   }
 
   const expiry = 5;
-  // Waktu entry disarankan: pembukaan candle 1m berikutnya (WIB)
   const now = new Date();
   const nextMinute = new Date(Math.ceil(now.getTime() / 60000) * 60000);
   const entryTimeWib = formatWibTime(nextMinute);
@@ -585,42 +629,42 @@ export function formatStockityMessage(analysis, m15, m5, m1, feedSource, elapsed
     Array.isArray(analysis.support_areas) && analysis.support_areas.length
       ? analysis.support_areas
       : [
-          ...m1.support_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)}`),
-          ...m5.support_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)}`),
+          ...m1.support_zones.map((z) => `${z.zone_low.toFixed(digits)} – ${z.zone_high.toFixed(digits)}`),
+          ...m5.support_zones.map((z) => `${z.zone_low.toFixed(digits)} – ${z.zone_high.toFixed(digits)}`),
         ].slice(0, 2);
 
   const resistanceList =
     Array.isArray(analysis.resistance_areas) && analysis.resistance_areas.length
       ? analysis.resistance_areas
       : [
-          ...m1.resistance_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)}`),
-          ...m5.resistance_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)}`),
+          ...m1.resistance_zones.map((z) => `${z.zone_low.toFixed(digits)} – ${z.zone_high.toFixed(digits)}`),
+          ...m5.resistance_zones.map((z) => `${z.zone_low.toFixed(digits)} – ${z.zone_high.toFixed(digits)}`),
         ].slice(0, 2);
 
   const supStr = supportList.length ? supportList.slice(0, 2).join(" | ") : "-";
   const resStr = resistanceList.length ? resistanceList.slice(0, 2).join(" | ") : "-";
 
   return (
-    `⚡ <b>STOCKITY — BTC/USD (1m | Exp ${expiry} mnt)</b>\n` +
+    `⚡ <b>STOCKITY CRYPTO — ${escapeHtml(pairLabel)} (1m | Exp ${expiry} mnt)</b>\n` +
     `--------------------------\n\n` +
     `🕐 <b>Jam Entry:</b> <code>${entryTimeWib}</code>\n` +
     `${signalLine}\n\n` +
-    `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(2)}</code> (Skor ${score}/100)\n` +
+    `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(digits)}</code> (Skor ${score}/100)\n` +
     `🧱 <b>Support:</b> <code>${escapeHtml(supStr)}</code>\n` +
     `🚧 <b>Resistance:</b> <code>${escapeHtml(resStr)}</code>\n\n` +
     `💡 <b>Alasan:</b> ${escapeHtml(analysis.entry_reason || "-")}\n\n` +
-    `<i>⚠️ Edukasi/read-only (khusus aset real BTC/USD, bukan Crypto IDX). ${elapsedSec.toFixed(1)}s.</i>`
+    `<i>⚠️ Edukasi/read-only (khusus aset crypto real ${escapeHtml(pairLabel)}, bukan Crypto IDX). ${elapsedSec.toFixed(1)}s.</i>`
   );
 }
 
-async function handleStockityCommand(chatId, env) {
+async function handleStockityCommand(chatId, env, asset) {
   const startedAt = Date.now();
   await sendTypingAction(env, chatId);
   const loadingMsgId = await sendTelegramMessage(
     env,
     chatId,
-    "⚡ <b>Loading Stockity BTC/USD...</b>\n" +
-      "Mengambil data real-time M15/M5/M1 &amp; menghitung Area Support/Resistance..."
+    `⚡ <b>Loading Stockity ${escapeHtml(asset.display)}...</b>\n` +
+      "Mengambil data real-time 1m/5m/15m &amp; menghitung Area Support/Resistance..."
   );
 
   try {
@@ -629,25 +673,25 @@ async function handleStockityCommand(chatId, env) {
     }
 
     const [raw15, raw5, raw1] = await Promise.all([
-      fetchBtcKlines("15m", 100),
-      fetchBtcKlines("5m", 100),
-      fetchBtcKlines("1m", 100),
+      fetchCryptoKlines(asset, "15m", 100),
+      fetchCryptoKlines(asset, "5m", 100),
+      fetchCryptoKlines(asset, "1m", 100),
     ]);
 
-    const m15 = analyzeTimeframeCandles("M15", raw15.candles);
-    const m5 = analyzeTimeframeCandles("M5", raw5.candles);
-    const m1 = analyzeTimeframeCandles("M1", raw1.candles);
+    const m15 = analyzeTimeframeCandles("M15", raw15.candles, asset.digits);
+    const m5 = analyzeTimeframeCandles("M5", raw5.candles, asset.digits);
+    const m1 = analyzeTimeframeCandles("M1", raw1.candles, asset.digits);
 
     const payloadForGemini = {
-      pair: "BTC/USD",
-      platform: "Stockity (Fixed-Time Trade 3-5m, Real Market)",
+      pair: asset.display,
+      platform: "Stockity Crypto (1m chart, expiry 5 menit, Real Market)",
       current_price: m1.current_price,
       timeframes: { M15: m15, M5: m5, M1: m1 },
     };
 
     const analysis = await callGeminiStockity(env, payloadForGemini);
     const elapsedSec = (Date.now() - startedAt) / 1000;
-    const msg = formatStockityMessage(analysis, m15, m5, m1, raw1.source, elapsedSec);
+    const msg = formatStockityMessage(analysis, m15, m5, m1, raw1.source, elapsedSec, asset);
 
     // Kirim HANYA ke chatId pemilik Stockity, lalu langsung hapus pesan loading
     await sendTelegramMessage(env, chatId, msg);
@@ -656,7 +700,7 @@ async function handleStockityCommand(chatId, env) {
     await sendTelegramMessage(
       env,
       chatId,
-      "⚠️ <b>Gagal menjalankan analisa Stockity BTC/USD.</b>\n" +
+      `⚠️ <b>Gagal menjalankan analisa Stockity ${escapeHtml(asset.display)}.</b>\n` +
         `Detail: <code>${escapeHtml(err && err.message ? err.message : "Error tidak diketahui")}</code>`
     );
   } finally {
@@ -684,13 +728,21 @@ async function handleTelegramUpdate(update, env) {
   const cmd = normalizeCommand(msg.text);
   if (!cmd) return;
 
-  // Perintah khusus Stockity BTC/USD (privat, hanya untuk STOCKITY_CHAT_ID)
-  if (["stockity", "btc", "btcusd", "support"].includes(cmd)) {
+  // Perintah khusus Stockity Crypto (privat, hanya untuk STOCKITY_CHAT_ID)
+  // Contoh: /stockity, /stockity eth, /crypto sol, /btc, /eth, /sol, /ltc, /xrp, /bnb, /doge
+  const stockityTriggers = new Set([
+    "stockity",
+    "crypto",
+    "support",
+    ...Object.keys(CRYPTO_PAIR_MAP),
+  ]);
+  if (stockityTriggers.has(cmd)) {
     if (!stockityAllowed.has(chatId)) {
       console.warn("Stockity command ignored for non-owner chat_id:", chatId);
       return;
     }
-    await handleStockityCommand(chatId, env);
+    const asset = resolveCryptoAsset(cmd, msg.text);
+    await handleStockityCommand(chatId, env, asset);
     return;
   }
 
@@ -752,7 +804,7 @@ async function handleTelegramUpdate(update, env) {
         : "Belum ada run";
 
       const stockityHelp = stockityAllowed.has(chatId)
-        ? "\n• <code>/stockity</code> (atau <code>/btc</code>) — Analisa super cepat BTC/USD + Area Support (khusus Anda)"
+        ? "\n• <code>/stockity</code> (atau <code>/btc</code>, <code>/eth</code>, <code>/sol</code>, <code>/xrp</code>, <code>/ltc</code>) — Analisa super cepat Crypto + Area Support (khusus Anda)"
         : "";
 
       await sendTelegramMessage(
