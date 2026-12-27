@@ -68,14 +68,18 @@ const CRYPTO_PAIR_MAP = {
   dogeusd: { display: "DOGE/USD", binance: "DOGEUSDT", kraken: "XDGUSD", yahoo: "DOGE-USD", digits: 5 },
 };
 
-const STOCKITY_SYSTEM_INSTRUCTION = `Anda adalah analis cepat Crypto untuk Stockity (chart 1m, kedaluwarsa 5 menit) berbasis Area Support & Resistance (S&R) serta Supply & Demand (S&D) yang sangat disiplin menjaga modal agar menghindari kekalahan.
+const STOCKITY_SYSTEM_INSTRUCTION = `Anda adalah analis cepat Crypto untuk Stockity (chart 1m, kedaluwarsa 5 menit) berbasis Area Support & Resistance (S&R), Supply & Demand (S&D), dan momentum tren M15/M5/M1.
 
-ATURAN WAJIB:
-1. Jika harga dekat/menyentuh Area Support kuat + pantulan jelas + tren M5/M15 mendukung (tidak terjepit Resistance terlalu dekat) -> signal = "BUY" dengan confidence_score 65-90.
-2. Jika harga dekat/menyentuh Area Resistance kuat + penolakan jelas + tren M5/M15 mendukung (tidak terjepit Support terlalu dekat) -> signal = "SELL" dengan confidence_score 65-90.
-3. Jika pasar sideways/choppy, harga terjepit sempit antara Support dan Resistance, tren M15/M5 konflik, atau sinyal lemah/jelek -> WAJIB set signal = "WAIT" dan confidence_score di bawah 65 (misal 40-62) agar pengguna TIDAK entry dan menghindari kekalahan.
+ATURAN WAJIB (evaluasi secara objektif, jangan terlalu pasif saat ada tren/pantulan jelas, dan jangan memaksakan entry saat sideways mati):
+1. SETUP BUY (NAIK) — set signal = "BUY" & confidence_score 65-90 jika SALAH SATU terpenuhi:
+   a) Pantulan Support/Demand: Harga menyentuh/mendekati Area Support atau Demand M1/M5 + muncul tanda pantulan (wick bawah/candle M1 bullish atau RSI <= 38 mulai berbalik naik) dan tren M15/M5 tidak jatuh vertikal tajam.
+   b) Ikuti Tren Naik (Bullish Continuation / Breakout): M15 dan M5 searah UPTREND/STRONG_UPTREND + harga memantul naik dari EMA 9/21 atau menembus Resistance dengan momentum naik jelas (RSI 48-75).
+2. SETUP SELL (TURUN) — set signal = "SELL" & confidence_score 65-90 jika SALAH SATU terpenuhi:
+   a) Penolakan Resistance/Supply: Harga menyentuh/mendekati Area Resistance atau Supply M1/M5 + muncul tanda penolakan (wick atas/candle M1 bearish atau RSI >= 62 mulai berbalik turun) dan tren M15/M5 tidak melonjak vertikal tajam.
+   b) Ikuti Tren Turun (Bearish Continuation / Breakdown): M15 dan M5 searah DOWNTREND/STRONG_DOWNTREND + harga tertolak turun dari EMA 9/21 atau menembus Support dengan momentum turun jelas (RSI 25-52).
+3. SETUP WAIT (JANGAN ENTRY) — set signal = "WAIT" & confidence_score 40-62 HANYA jika pasar benar-benar sideways/choppy tanpa arah, candle M1 doji bolak-balik, tren M15 vs M5 konflik tanpa pantulan S&R jelas, atau sinyal benar-benar berisiko tinggi.
 4. Set expiry_minutes = 5 (sesuai kedaluwarsa 5 menit di Stockity).
-5. Tulis entry_reason SANGAT SINGKAT (1-2 kalimat padat dalam Bahasa Indonesia), jelaskan dengan jujur alasan Support/Resistance atau kenapa kondisi masih berisiko.`;
+5. Tulis entry_reason SANGAT SINGKAT (1-2 kalimat padat Bahasa Indonesia), jelaskan setup S&R / tren M5-M15 atau alasan kenapa masih berisiko.`;
 
 function parseIdSet(raw) {
   if (!raw) return new Set();
@@ -591,7 +595,7 @@ async function callGeminiStockity(env, summaryObj) {
 
 const STOCKITY_MIN_SAFE_SCORE = 65;
 const STOCKITY_SIGNAL_COOLDOWN_MS = 5 * 60 * 1000; // 5 menit (sesuai expiry 5 mnt agar tidak dobel sinyal)
-const STOCKITY_GEMINI_THROTTLE_MS = 2 * 60 * 1000; // Minimal jeda 2 menit antar cek AI agar hemat kuota
+const STOCKITY_KV_HEARTBEAT_MS = 10 * 60 * 1000; // Simpan status heartbeat max tiap 10 menit (hemat kuota tulis KV)
 const STOCKITY_WATCH_KV_KEY = "stockity_auto_watch";
 
 function formatWibTime(dateObj) {
@@ -716,7 +720,7 @@ export function isPriceNearSupportOrResistance(m1, m5) {
   const price = Number(m1 && m1.current_price);
   if (!Number.isFinite(price) || price <= 0) return false;
   const atr = Math.max(Number(m1.atr_14 || 0), Number((m5 && m5.atr_14) || 0) * 0.4);
-  const threshold = Math.max(atr * 1.1, price * 0.0005);
+  const threshold = Math.max(atr * 1.2, price * 0.0006);
 
   const zones = [
     ...(m1.support_zones || []),
@@ -738,6 +742,26 @@ export function isPriceNearSupportOrResistance(m1, m5) {
       return true;
     }
   }
+  return false;
+}
+
+export function hasStockitySetupCandidate(m1, m5, m15) {
+  // 1. Harga mendekati/menyentuh Area Support/Resistance atau S&D (M1/M5)
+  if (isPriceNearSupportOrResistance(m1, m5)) return true;
+
+  // 2. Tren M15 & M5 searah kuat (peluang follow-trend / pullback EMA / breakout)
+  const isBull = (t) => t === "UPTREND" || t === "STRONG_UPTREND";
+  const isBear = (t) => t === "DOWNTREND" || t === "STRONG_DOWNTREND";
+  if (m5 && m15) {
+    if ((isBull(m5.trend) && isBull(m15.trend)) || (isBear(m5.trend) && isBear(m15.trend))) {
+      return true;
+    }
+  }
+
+  // 3. Kondisi RSI M1 ekstrem (peluang pantulan oversold / penolakan overbought)
+  const rsi1 = Number((m1 && m1.rsi_14) || 50);
+  if (rsi1 <= 36 || rsi1 >= 64) return true;
+
   return false;
 }
 
@@ -816,7 +840,7 @@ async function pauseStockityWatch(env, chatId) {
   return await saveStockityState(env, payload);
 }
 
-async function checkStockityAutoWatch(env) {
+async function checkStockityAutoWatch(env, scheduledMinute = 0) {
   if (!env.GEMINI_API_KEY) return;
   const stockityAllowed = parseIdSet(env.STOCKITY_CHAT_ID);
   if (stockityAllowed.size === 0) return;
@@ -842,20 +866,19 @@ async function checkStockityAutoWatch(env) {
     return;
   }
 
-  // Tahap 1 (Gratis, 0 kuota AI): cek harga real-time apakah sedang dekat Area Support/Resistance
+  // Hemat kuota AI jika cron 1 menit (jalan di menit genap + kelipatan 5; jika cron 5 menit semua tick tetap jalan 100%)
+  if (scheduledMinute % 2 !== 0 && scheduledMinute % 5 !== 0) {
+    return;
+  }
+
+  // Tahap 1 (Gratis, 0 kuota AI): cek apakah ada kandidat S&R, tren searah M5/M15, atau RSI ekstrem
   const market = await fetchStockityMarketData(asset);
-  if (!isPriceNearSupportOrResistance(market.m1, market.m5)) {
-    console.log("Stockity auto-scan: harga belum di area S&R, skip panggilan AI.");
+  if (!hasStockitySetupCandidate(market.m1, market.m5, market.m15)) {
+    console.log("Stockity auto-scan: belum ada kandidat S&R/tren/RSI, skip AI.");
     return;
   }
 
-  // Throttling panggilan Gemini maksimal tiap 2 menit jika harga terus menempel di S&R
-  const lastCheck = Number((state && state.lastGeminiCheckAtMs) || 0);
-  if (nowMs - lastCheck < STOCKITY_GEMINI_THROTTLE_MS) {
-    return;
-  }
-
-  // Tahap 2: harga sedang di area Support/Resistance -> validasi cepat via Gemini
+  // Tahap 2: validasi cepat via Gemini
   const { analysis, m15, m5, m1, feedSource, elapsedSec } = await runStockityAnalysis(
     env,
     asset,
@@ -874,18 +897,26 @@ async function checkStockityAutoWatch(env) {
       { isAutoAlert: true, hasAutoWatch: Boolean(env.STOCKITY_STATE) }
     );
     await sendTelegramMessage(env, chatId, msg);
-    // Tetap AKTIF 24/7 untuk sinyal Support/Resistance berikutnya (hanya cooldown 5 mnt anti-spam)
+    // Tetap AKTIF 24/7 untuk sinyal berikutnya (cooldown 5 mnt anti-spam)
     await saveStockityWatch(env, chatId, assetKey, {
       lastSignalSentAtMs: nowMs,
       lastGeminiCheckAtMs: nowMs,
+      lastAutoScore: Number(analysis.confidence_score || 0),
+      lastAutoSignal: String(analysis.signal || "BUY"),
     });
-    console.log("Stockity auto-scan: sinyal Support/Resistance AMAN terkirim ke", chatId);
+    console.log("Stockity auto-scan: sinyal AMAN terkirim otomatis ke", chatId);
   } else {
-    await saveStockityWatch(env, chatId, assetKey, {
-      lastGeminiCheckAtMs: nowMs,
-    });
+    // Hemat kuota tulis KV (free tier 1.000/hari): update heartbeat max tiap 10 menit
+    const lastHeartbeat = Number((state && state.lastGeminiCheckAtMs) || 0);
+    if (nowMs - lastHeartbeat >= STOCKITY_KV_HEARTBEAT_MS) {
+      await saveStockityWatch(env, chatId, assetKey, {
+        lastGeminiCheckAtMs: nowMs,
+        lastAutoScore: Number(analysis.confidence_score || 0),
+        lastAutoSignal: String(analysis.signal || "WAIT"),
+      });
+    }
     console.log(
-      "Stockity auto-scan: di area S&R tapi belum aman (skor=" +
+      "Stockity auto-scan: kandidat ada tapi belum aman (skor=" +
         analysis.confidence_score +
         "), lanjut pantau diam-diam."
     );
@@ -912,6 +943,8 @@ async function handleStockityCommand(chatId, env, asset, assetKey = "btc") {
     // Selalu aktifkan pantauan otomatis 24/7 untuk pair ini (anti-spam 5 mnt jika baru saja kirim sinyal aman)
     const hasAutoWatch = await saveStockityWatch(env, chatId, assetKey, {
       lastGeminiCheckAtMs: nowMs,
+      lastAutoScore: Number(analysis.confidence_score || 0),
+      lastAutoSignal: String(analysis.signal || "WAIT"),
       ...(isSafe ? { lastSignalSentAtMs: nowMs } : {}),
     });
 
@@ -1058,9 +1091,10 @@ async function handleTelegramUpdate(update, env) {
     }
 
     if (["status", "help", "menu"].includes(cmd)) {
-      const [wf, lastRun] = await Promise.all([
+      const [wf, lastRun, stockityState] = await Promise.all([
         getWorkflowState(env),
         getLatestRun(env),
+        stockityAllowed.has(chatId) ? loadStockityState(env) : Promise.resolve(null),
       ]);
       const isActive = wf.state === "active";
       const badge = isActive ? "🟢 ON (Aktif 24/7)" : "⏸️ OFF (Dijeda)";
@@ -1068,19 +1102,35 @@ async function handleTelegramUpdate(update, env) {
         ? `#${lastRun.run_number} (${lastRun.conclusion || lastRun.status}) — ${lastRun.created_at}`
         : "Belum ada run";
 
-      const stockityHelp = stockityAllowed.has(chatId)
-        ? "\n• <code>/stockity</code> (atau <code>/btc</code>, <code>/eth</code>, <code>/sol</code>, <code>/xrp</code>, <code>/ltc</code>) — Cek &amp; aktifkan Auto-Sinyal Support/Resistance 24/7 (khusus Anda)\n• <code>/stockity_on</code> / <code>/stockity_off</code> — Nyalakan / jeda Auto-Sinyal Stockity tanpa mengganggu MT5"
-        : "";
+      let stockityStatusBlock = "";
+      let stockityHelp = "";
+      if (stockityAllowed.has(chatId)) {
+        const stOn = !stockityState || stockityState.active !== false;
+        const stPair = (CRYPTO_PAIR_MAP[(stockityState && stockityState.assetKey) || "btc"] || CRYPTO_PAIR_MAP.btc).display;
+        const lastCheckStr =
+          stockityState && stockityState.lastGeminiCheckAtMs
+            ? `${formatWibTime(new Date(stockityState.lastGeminiCheckAtMs))} (Skor ${stockityState.lastAutoScore ?? "-"}/100)`
+            : "Belum tercatat";
+        const lastSigStr =
+          stockityState && stockityState.lastSignalSentAtMs
+            ? formatWibTime(new Date(stockityState.lastSignalSentAtMs))
+            : "Belum ada sinyal aman";
+        stockityStatusBlock =
+          `\n⚡ <b>Auto-Stockity (Privat):</b> ${stOn ? "🟢 ON 24/7" : "⏸️ OFF"} (${escapeHtml(stPair)})\n` +
+          `🔍 <b>Scan Terakhir:</b> <code>${escapeHtml(lastCheckStr)}</code> | <b>Sinyal Terakhir:</b> <code>${escapeHtml(lastSigStr)}</code>\n`;
+        stockityHelp =
+          "\n• <code>/stockity</code> (atau <code>/btc</code>, <code>/eth</code>, <code>/sol</code>, <code>/xrp</code>, <code>/ltc</code>) — Cek &amp; aktifkan Auto-Sinyal Support/Resistance 24/7 (khusus Anda)\n• <code>/stockity_on</code> / <code>/stockity_off</code> — Nyalakan / jeda Auto-Sinyal Stockity tanpa mengganggu MT5";
+      }
 
       await sendTelegramMessage(
         env,
         chatId,
         "🤖 <b>STATUS BOT ANALISIS (Cloudflare + GitHub 24/7)</b>\n" +
           "━━━━━━━━━━━━━━━━━━\n" +
-          `⚡ <b>Status:</b> ${badge}\n` +
-          "🥇 <b>Pair:</b> <code>XAU/USD, BTC/USD</code> (H4/H1 Tren → M5 S&amp;R + S&amp;D)\n" +
-          "⏱️ <b>Jadwal Otomatis:</b> Setiap 5 menit (24/7 via Cloudflare Cron)\n" +
-          `📊 <b>Run Terakhir:</b> <code>${escapeHtml(runInfo)}</code>\n\n` +
+          `⚡ <b>Status MT5:</b> ${badge}\n` +
+          "🥇 <b>Pair MT5:</b> <code>XAU/USD, BTC/USD</code> (H4/H1 Tren → M5 S&amp;R + S&amp;D)\n" +
+          `📊 <b>Run MT5 Terakhir:</b> <code>${escapeHtml(runInfo)}</code>` +
+          `${stockityStatusBlock}\n` +
           "<b>Perintah Instan (&lt; 1 detik):</b>\n" +
           "• <code>/start</code> atau <code>/on</code> — Aktifkan 24/7 &amp; langsung analisa\n" +
           "• <code>/analisa</code> — Kirim analisa XAU/USD &amp; BTC/USD sekarang\n" +
@@ -1142,10 +1192,10 @@ export default {
         const scheduledDate = new Date((event && event.scheduledTime) || Date.now());
         const scheduledMinute = scheduledDate.getUTCMinutes();
 
-        // 1. Pemantauan otomatis Support/Resistance Stockity setiap 1 menit (24/7, privat ke STOCKITY_CHAT_ID)
-        //    Pre-filter di JS gratis (0 kuota AI), hanya panggil Gemini saat harga mendekati Area S&R
+        // 1. Pemantauan otomatis Support/Resistance Stockity (24/7, privat ke STOCKITY_CHAT_ID)
+        //    Pre-filter di JS gratis (0 kuota AI), validasi Gemini saat kandidat S&R/tren/RSI muncul
         try {
-          await checkStockityAutoWatch(env);
+          await checkStockityAutoWatch(env, scheduledMinute);
         } catch (err) {
           console.error("Stockity auto-watch cron error:", err && err.message ? err.message : err);
         }
