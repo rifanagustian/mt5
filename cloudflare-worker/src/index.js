@@ -51,15 +51,15 @@ const STOCKITY_RESPONSE_SCHEMA = {
   ],
 };
 
-const STOCKITY_SYSTEM_INSTRUCTION = `Anda adalah analis teknikal cepat BTC/USD untuk gaya Fixed-Time Trade (Stockity) berbasis Support & Resistance (S&R) dan Supply & Demand (S&D) multi-timeframe (M15, M5, M1).
+const STOCKITY_SYSTEM_INSTRUCTION = `Anda adalah analis cepat BTC/USD untuk Stockity (chart 1m, kedaluwarsa 5 menit) berbasis Area Support & Resistance (S&R) serta Supply & Demand (S&D).
 
 ATURAN WAJIB:
-1. Fokus utama pada AREA SUPPORT dan AREA RESISTANCE terdekat (M15, M5, M1) serta zona Demand/Supply fresh.
-2. Evaluasi arah tren M15 & M5, lalu gunakan M1 (RSI, EMA 9/21/50, dan rejection wick 5 candle terakhir) untuk timing presisi.
-3. Rekomendasikan expiry_minutes antara 3 sampai 5 menit (jangan 1 menit kecuali momentum sangat bersih).
-4. Jika confidence_score < 65, harga berada di tengah-tengah jauh dari S&R/S&D, atau M15 & M5 saling konflik kuat, WAJIB set signal = "WAIT" (jangan memaksakan NAIK/TURUN).
-5. Tetap isi support_areas dan resistance_areas secara akurat dan ringkas berdasarkan angka nyata pada data (format contoh: "49150.00 - 49180.00 (M5 Demand)").
-6. Tulis entry_zone, entry_reason, dan risk_warning dalam Bahasa Indonesia yang ringkas, jelas, objektif, dan tidak menjanjikan profit pasti.`;
+1. Fokus utama pada AREA SUPPORT dan AREA RESISTANCE terdekat dari chart 1m (dengan konfirmasi 5m/15m).
+2. Jika harga sedang dekat/menyentuh Area Support kuat + ada tanda pantulan/oversold -> signal = "NAIK" (BUY).
+3. Jika harga sedang dekat/menyentuh Area Resistance kuat + ada tanda penolakan/overbought -> signal = "TURUN" (SELL).
+4. Jika confidence_score < 65 atau harga masih di tengah-tengah jauh dari Support/Resistance -> WAJIB set signal = "WAIT".
+5. Set expiry_minutes = 5 (sesuai kedaluwarsa 5 menit di Stockity).
+6. Tulis entry_reason SANGAT SINGKAT (1-2 kalimat padat dalam Bahasa Indonesia), langsung sebutkan alasan support/resistance (contoh: "Harga menyentuh area Support 49150-49180 dengan pantulan candle 1m & RSI rendah.").`;
 
 function parseIdSet(raw) {
   if (!raw) return new Set();
@@ -553,6 +553,14 @@ async function callGeminiStockity(env, summaryObj) {
   throw new Error(lastErr || "Gagal menghubungi Gemini API.");
 }
 
+function formatWibTime(dateObj) {
+  // Konversi ke WIB (UTC+7) -> "HH:MM WIB"
+  const wib = new Date(dateObj.getTime() + 7 * 60 * 60 * 1000);
+  const hh = String(wib.getUTCHours()).padStart(2, "0");
+  const mm = String(wib.getUTCMinutes()).padStart(2, "0");
+  return `${hh}:${mm} WIB`;
+}
+
 export function formatStockityMessage(analysis, m15, m5, m1, feedSource, elapsedSec) {
   const score = Math.max(0, Math.min(100, Number(analysis.confidence_score || 0)));
   let signal = String(analysis.signal || "WAIT").toUpperCase();
@@ -560,45 +568,48 @@ export function formatStockityMessage(analysis, m15, m5, m1, feedSource, elapsed
     signal = "WAIT";
   }
 
-  const expiry = Math.max(1, Math.min(15, Number(analysis.expiry_minutes || 3)));
-  let signalLine = "⛔ <b>SINYAL: WAIT (Tunggu Area Support/Resistance)</b>";
+  const expiry = 5;
+  // Waktu entry disarankan: pembukaan candle 1m berikutnya (WIB)
+  const now = new Date();
+  const nextMinute = new Date(Math.ceil(now.getTime() / 60000) * 60000);
+  const entryTimeWib = formatWibTime(nextMinute);
+
+  let signalLine = "⛔ <b>WAIT</b> (Belum di area Support/Resistance)";
   if (signal === "NAIK") {
-    signalLine = `🟢 <b>SINYAL: NAIK (CALL) — Expiry ${expiry} Menit</b>`;
+    signalLine = `🟢 <b>BUY (NAIK)</b> — Kedaluwarsa <b>${expiry} mnt</b>`;
   } else if (signal === "TURUN") {
-    signalLine = `🔴 <b>SINYAL: TURUN (PUT) — Expiry ${expiry} Menit</b>`;
+    signalLine = `🔴 <b>SELL (TURUN)</b> — Kedaluwarsa <b>${expiry} mnt</b>`;
   }
 
-  // Fallback support/resistance langsung dari kalkulator jika array LLM kosong
   const supportList =
     Array.isArray(analysis.support_areas) && analysis.support_areas.length
       ? analysis.support_areas
       : [
-          ...m5.support_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)} (M5 S&R)`),
-          ...m15.support_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)} (M15 S&R)`),
-        ].slice(0, 3);
+          ...m1.support_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)}`),
+          ...m5.support_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)}`),
+        ].slice(0, 2);
 
   const resistanceList =
     Array.isArray(analysis.resistance_areas) && analysis.resistance_areas.length
       ? analysis.resistance_areas
       : [
-          ...m5.resistance_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)} (M5 S&R)`),
-          ...m15.resistance_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)} (M15 S&R)`),
-        ].slice(0, 3);
+          ...m1.resistance_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)}`),
+          ...m5.resistance_zones.map((z) => `${z.zone_low.toFixed(2)} – ${z.zone_high.toFixed(2)}`),
+        ].slice(0, 2);
 
-  const formatBullet = (items) =>
-    items.length ? items.slice(0, 3).map((x) => `• <code>${escapeHtml(x)}</code>`).join("\n") : "• -";
+  const supStr = supportList.length ? supportList.slice(0, 2).join(" | ") : "-";
+  const resStr = resistanceList.length ? resistanceList.slice(0, 2).join(" | ") : "-";
 
   return (
-    `⚡ <b>STOCKITY — BTC/USD (M15/M5 → M1)</b>\n` +
+    `⚡ <b>STOCKITY — BTC/USD (1m | Exp ${expiry} mnt)</b>\n` +
     `--------------------------\n\n` +
+    `🕐 <b>Jam Entry:</b> <code>${entryTimeWib}</code>\n` +
     `${signalLine}\n\n` +
-    `💵 <b>Harga Live:</b> <code>${m1.current_price.toFixed(2)}</code> | <b>Skor:</b> ${score}/100\n` +
-    `🧭 <b>Tren:</b> M15 <b>${escapeHtml(m15.trend)}</b> | M5 <b>${escapeHtml(m5.trend)}</b> | RSI M1: <code>${m1.rsi_14}</code>\n\n` +
-    `📍 <b>Area Entry / Pantulan:</b>\n<code>${escapeHtml(analysis.entry_zone || "-")}</code>\n\n` +
-    `🧱 <b>Area Support Kuat (S&amp;R + Demand):</b>\n${formatBullet(supportList)}\n\n` +
-    `🚧 <b>Area Resistance Kuat (S&amp;R + Supply):</b>\n${formatBullet(resistanceList)}\n\n` +
-    `💡 <b>Alasan:</b>\n${escapeHtml(analysis.entry_reason || "-")}\n\n` +
-    `⚠️ <i>${escapeHtml(analysis.risk_warning || "Risiko FTT tinggi.")} Feed: ${escapeHtml(feedSource)} (bukan OTC). Selesai dalam ${elapsedSec.toFixed(1)}s.</i>`
+    `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(2)}</code> (Skor ${score}/100)\n` +
+    `🧱 <b>Support:</b> <code>${escapeHtml(supStr)}</code>\n` +
+    `🚧 <b>Resistance:</b> <code>${escapeHtml(resStr)}</code>\n\n` +
+    `💡 <b>Alasan:</b> ${escapeHtml(analysis.entry_reason || "-")}\n\n` +
+    `<i>⚠️ Edukasi/read-only (khusus aset real BTC/USD, bukan Crypto IDX). ${elapsedSec.toFixed(1)}s.</i>`
   );
 }
 
