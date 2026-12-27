@@ -2,10 +2,11 @@ name = "xauusd-telegram-bot"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 
-# Cloudflare Cron Trigger (100% gratis, tepat waktu):
-# Memicu analisa XAU/USD & BTC/USD setiap 5 menit 24/7 (termasuk akhir pekan untuk BTC/USD).
+# Cloudflare Cron Trigger (100% gratis, 1 menit = 1.440/hari dari kuota 100.000/hari):
+# - Stockity: memantau Area Support/Resistance otomatis setiap 1 menit 24/7 (kirim otomatis tiap ada sinyal aman)
+# - MT5 (XAU/USD & BTC/USD): tetap dipicu tiap 5 menit (menit kelipatan 5) agar tidak boros GitHub Actions
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]
 
 [vars]
 GITHUB_OWNER = "rifanagustian"
