@@ -30,7 +30,7 @@ const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1/models";
 const STOCKITY_RESPONSE_SCHEMA = {
   type: "OBJECT",
   properties: {
-    signal: { type: "STRING", enum: ["NAIK", "TURUN", "WAIT"] },
+    signal: { type: "STRING", enum: ["BUY", "SELL"] },
     confidence_score: { type: "INTEGER" },
     expiry_minutes: { type: "INTEGER" },
     entry_zone: { type: "STRING" },
@@ -71,10 +71,10 @@ const CRYPTO_PAIR_MAP = {
 const STOCKITY_SYSTEM_INSTRUCTION = `Anda adalah analis cepat Crypto untuk Stockity (chart 1m, kedaluwarsa 5 menit) berbasis Area Support & Resistance (S&R) serta Supply & Demand (S&D).
 
 ATURAN WAJIB:
-1. Fokus utama pada AREA SUPPORT dan AREA RESISTANCE terdekat dari chart 1m (dengan konfirmasi 5m/15m).
-2. Jika harga sedang dekat/menyentuh Area Support kuat + ada tanda pantulan/oversold -> signal = "NAIK" (BUY).
-3. Jika harga sedang dekat/menyentuh Area Resistance kuat + ada tanda penolakan/overbought -> signal = "TURUN" (SELL).
-4. Jika confidence_score < 65 atau harga masih di tengah-tengah jauh dari Support/Resistance -> WAJIB set signal = "WAIT".
+1. Selalu pilih arah kecenderungan terkuat antara "BUY" (NAIK) atau "SELL" (TURUN) berdasarkan posisi harga terhadap Area Support/Resistance 1m & 5m, arah tren EMA 9/21/50, dan RSI 14.
+2. Jika harga dekat/menyentuh Area Support kuat + ada tanda pantulan/oversold -> signal = "BUY" dengan confidence_score tinggi (65-90).
+3. Jika harga dekat/menyentuh Area Resistance kuat + ada tanda penolakan/overbought -> signal = "SELL" dengan confidence_score tinggi (65-90).
+4. Jika kondisi pasar masih kurang jelas/sideways di tengah-tengah, tetap pilih arah bias terdekat ("BUY" atau "SELL"), namun WAJIB berikan confidence_score di bawah 65 (misal 45-60) sebagai tanda hati-hati.
 5. Set expiry_minutes = 5 (sesuai kedaluwarsa 5 menit di Stockity).
 6. Tulis entry_reason SANGAT SINGKAT (1-2 kalimat padat dalam Bahasa Indonesia), langsung sebutkan alasan support/resistance (contoh: "Harga menyentuh area Support 49150-49180 dengan pantulan candle 1m & RSI rendah.").`;
 
@@ -608,9 +608,11 @@ export function formatStockityMessage(
   const digits = asset.digits || 2;
   const pairLabel = asset.display || "BTC/USD";
   const score = Math.max(0, Math.min(100, Number(analysis.confidence_score || 0)));
-  let signal = String(analysis.signal || "WAIT").toUpperCase();
-  if (!["NAIK", "TURUN", "WAIT"].includes(signal) || score < 65) {
-    signal = "WAIT";
+  const rawSig = String(analysis.signal || "").toUpperCase();
+  let signal = rawSig === "SELL" || rawSig === "TURUN" ? "SELL" : "BUY";
+  if (rawSig !== "BUY" && rawSig !== "NAIK" && rawSig !== "SELL" && rawSig !== "TURUN") {
+    // Fallback deterministik dari posisi harga vs EMA 21 M1
+    signal = m1.current_price >= m1.ema_21 ? "BUY" : "SELL";
   }
 
   const expiry = 5;
@@ -618,12 +620,15 @@ export function formatStockityMessage(
   const nextMinute = new Date(Math.ceil(now.getTime() / 60000) * 60000);
   const entryTimeWib = formatWibTime(nextMinute);
 
-  let signalLine = "⛔ <b>WAIT</b> (Belum di area Support/Resistance)";
-  if (signal === "NAIK") {
-    signalLine = `🟢 <b>BUY (NAIK)</b> — Kedaluwarsa <b>${expiry} mnt</b>`;
-  } else if (signal === "TURUN") {
-    signalLine = `🔴 <b>SELL (TURUN)</b> — Kedaluwarsa <b>${expiry} mnt</b>`;
-  }
+  const signalLine =
+    signal === "BUY"
+      ? `🟢 <b>PILIHAN: BUY (NAIK)</b> — <b>${expiry} mnt</b>`
+      : `🔴 <b>PILIHAN: SELL (TURUN)</b> — <b>${expiry} mnt</b>`;
+
+  const strengthLine =
+    score >= 65
+      ? `✅ <b>Kekuatan:</b> KUAT (${score}/100)`
+      : `⚠️ <b>Kekuatan:</b> LEMAH / HATI-HATI (${score}/100 — lebih aman tunggu dekat S&amp;R)`;
 
   const supportList =
     Array.isArray(analysis.support_areas) && analysis.support_areas.length
@@ -648,12 +653,13 @@ export function formatStockityMessage(
     `⚡ <b>STOCKITY CRYPTO — ${escapeHtml(pairLabel)} (1m | Exp ${expiry} mnt)</b>\n` +
     `--------------------------\n\n` +
     `🕐 <b>Jam Entry:</b> <code>${entryTimeWib}</code>\n` +
-    `${signalLine}\n\n` +
-    `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(digits)}</code> (Skor ${score}/100)\n` +
-    `🧱 <b>Support:</b> <code>${escapeHtml(supStr)}</code>\n` +
-    `🚧 <b>Resistance:</b> <code>${escapeHtml(resStr)}</code>\n\n` +
+    `${signalLine}\n` +
+    `${strengthLine}\n\n` +
+    `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(digits)}</code>\n` +
+    `🧱 <b>Area Support:</b> <code>${escapeHtml(supStr)}</code>\n` +
+    `🚧 <b>Area Resistance:</b> <code>${escapeHtml(resStr)}</code>\n\n` +
     `💡 <b>Alasan:</b> ${escapeHtml(analysis.entry_reason || "-")}\n\n` +
-    `<i>⚠️ Edukasi/read-only (khusus aset crypto real ${escapeHtml(pairLabel)}, bukan Crypto IDX). ${elapsedSec.toFixed(1)}s.</i>`
+    `<i>⚠️ Edukasi/read-only (aset crypto real ${escapeHtml(pairLabel)}, bukan Crypto IDX). ${elapsedSec.toFixed(1)}s.</i>`
   );
 }
 
