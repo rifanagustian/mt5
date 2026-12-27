@@ -49,12 +49,14 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
-      - name: Pulihkan & simpan state anti-spam serta kontrol Telegram antar-run
+      - name: Pulihkan & simpan state siklus hidup sinyal, riwayat SQLite, dan cache berita
         uses: actions/cache@v4
         with:
           path: |
             logs/sent_signals_state.json
             logs/bot_control_state.json
+            logs/signals_history.db
+            logs/economic_news_cache.json
           key: xauusd-analyst-state-${{ github.run_id }}
           restore-keys: |
             xauusd-analyst-state-
@@ -71,19 +73,28 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
 
-          # Konfigurasi strategi XAUUSD MTF
-          GEMINI_MODEL: gemini-3.5-flash-lite
-          GEMINI_TEMPERATURE: "0.2"
+          # Konfigurasi strategi SMC Zero-Floating Multi-Timeframe (XAUUSD & BTCUSD)
+          ENGINE_MODE: smc
           DATA_SOURCE: yfinance
           TRADING_PAIRS: XAUUSD,BTCUSD
           TIMEFRAMES: H4,H1,M5
           TREND_TIMEFRAMES: H4,H1
           ENTRY_TIMEFRAME: M5
           CANDLE_COUNT: "200"
-          MIN_CONFIDENCE_SCORE: "75"
-          MIN_TP1_PIPS: "100.0"
-          MAX_SAFE_TP_PIPS: "300.0"
+          MIN_RR_RATIO: "2.0"
+          PROXIMITY_ATR_MULTIPLIER: "2.5"
+          SL_ATR_BUFFER_MULTIPLIER: "0.35"
+          MAX_ENTRY_DRIFT_ATR: "2.0"
           MAX_SL_PIPS: "100.0"
+          MAX_SL_PIPS_BTC: "600.0"
+          WARNING_EXPIRY_MINUTES: "180"
+          CONFIRMED_EXPIRY_MINUTES: "15"
+          CONFIRMED_MAX_EXPIRY_MINUTES: "30"
+          SIGNALS_DB_FILE: logs/signals_history.db
+          ENABLE_NEWS_FILTER: "true"
+          NEWS_WINDOW_MINUTES: "30"
+          NEWS_CACHE_FILE: logs/economic_news_cache.json
+          APPLY_NEWS_FILTER_TO_BTC: "false"
           RECOMMENDED_LOT_SIZE: "0.10"
           MAX_SPREAD_POINTS_JSON: '{"XAUUSD": 50.0, "BTCUSD": 100.0}'
           COOLDOWN_MINUTES: "0"

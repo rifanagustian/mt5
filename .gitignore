@@ -28,3 +28,4 @@ data/*.csv
 .pytest_cache/
 .vscode/
 .idea/
+cloudflare-worker/.wrangler/

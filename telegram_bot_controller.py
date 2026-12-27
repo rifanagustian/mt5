@@ -39,6 +39,7 @@ class TelegramCommandListener:
         notifier: TelegramNotifier,
         on_analyze_now: Callable[[str], None],
         get_status_info: Callable[[], dict[str, Any]] | None = None,
+        get_stats_report: Callable[[], str] | None = None,
         shutdown_event: threading.Event | None = None,
         long_poll_timeout: int = 20,
     ) -> None:
@@ -46,6 +47,7 @@ class TelegramCommandListener:
         self.notifier = notifier
         self.on_analyze_now = on_analyze_now
         self.get_status_info = get_status_info
+        self.get_stats_report = get_stats_report
         self.shutdown_event = shutdown_event or threading.Event()
         self.long_poll_timeout = long_poll_timeout
 
@@ -136,6 +138,7 @@ class TelegramCommandListener:
             "• <code>/start</code> atau <code>/on</code> — Aktifkan sistem &amp; langsung analisa sekarang\n"
             "• <code>/analisa</code> — Jalankan analisa XAUUSD terkini saat ini juga\n"
             "• <code>/off</code> — Jeda pengiriman otomatis\n"
+            "• <code>/statistik</code> — Lihat riwayat &amp; win rate sinyal\n"
             "• <code>/status</code> — Cek status sistem"
         )
 
@@ -191,6 +194,16 @@ class TelegramCommandListener:
                 "kapan saja untuk mengaktifkan kembali &amp; langsung menerima analisis terbaru.",
             )
             return "OFF"
+
+        if cmd in {"statistik", "stats", "riwayat", "performa"}:
+            logger.info("Perintah '%s' diterima dari chat_id=%s.", cmd, str_chat_id)
+            report = (
+                self.get_stats_report()
+                if self.get_stats_report
+                else "📊 Belum ada data statistik sinyal yang tersimpan."
+            )
+            self.notifier.send_text(str_chat_id, report)
+            return "STATS"
 
         if cmd in {"status", "help", "menu"}:
             logger.info("Perintah '%s' diterima dari chat_id=%s.", cmd, str_chat_id)

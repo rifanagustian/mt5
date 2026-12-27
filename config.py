@@ -24,6 +24,9 @@ VALID_TIMEFRAMES: frozenset[str] = frozenset(
 # Sumber data pasar yang didukung
 VALID_DATA_SOURCES: frozenset[str] = frozenset({"auto", "mt5", "yfinance", "csv"})
 
+# Mode mesin analisis yang didukung ("smc" = algoritmik MTF H4/H1/M5 murni, "gemini" = legacy AI)
+VALID_ENGINE_MODES: frozenset[str] = frozenset({"smc", "gemini"})
+
 # Pola nilai placeholder yang tidak boleh lolos validasi mode live
 _PLACEHOLDER_PREFIXES: tuple[str, ...] = (
     "isi_dengan_",
@@ -235,6 +238,24 @@ class AppConfig:
         default_factory=lambda: {"XAUUSD": 50.0, "BTCUSD": 100.0}
     )
 
+    # Mode mesin analisis & parameter strategi SMC Zero-Floating (H4 -> H1 -> M5)
+    engine_mode: str = "smc"  # "smc" (algoritmik deterministik) atau "gemini"
+    min_rr_ratio: float = 2.0
+    proximity_atr_multiplier: float = 2.5
+    sl_atr_buffer_multiplier: float = 0.35
+    max_entry_drift_atr: float = 2.0
+    max_sl_pips_btc: float = 600.0
+    warning_expiry_minutes: int = 180
+    confirmed_expiry_minutes: int = 15
+    confirmed_max_expiry_minutes: int = 30
+    signals_db_file: str = "logs/signals_history.db"
+
+    # Filter berita ekonomi berdampak tinggi (High-Impact News USD)
+    enable_news_filter: bool = True
+    news_window_minutes: int = 30
+    news_cache_file: str = "logs/economic_news_cache.json"
+    apply_news_filter_to_btc: bool = False
+
     # Penjadwalan, polling real-time, dan anti-spam
     schedule_interval_minutes: int = 5
     poll_interval_seconds: int = 30
@@ -294,6 +315,16 @@ class AppConfig:
             "max_safe_tp_pips": self.max_safe_tp_pips,
             "max_sl_pips": self.max_sl_pips,
             "recommended_lot_size": self.recommended_lot_size,
+            "engine_mode": self.engine_mode,
+            "min_rr_ratio": self.min_rr_ratio,
+            "proximity_atr_multiplier": self.proximity_atr_multiplier,
+            "sl_atr_buffer_multiplier": self.sl_atr_buffer_multiplier,
+            "warning_expiry_minutes": self.warning_expiry_minutes,
+            "confirmed_expiry_minutes": self.confirmed_expiry_minutes,
+            "confirmed_max_expiry_minutes": self.confirmed_max_expiry_minutes,
+            "signals_db_file": self.signals_db_file,
+            "enable_news_filter": self.enable_news_filter,
+            "news_window_minutes": self.news_window_minutes,
             "default_max_spread_points": self.default_max_spread_points,
             "max_spread_points_map": self.max_spread_points_map,
             "schedule_interval_minutes": self.schedule_interval_minutes,
@@ -403,6 +434,22 @@ class AppConfig:
                 f"Pilihan valid: {sorted(VALID_DATA_SOURCES)}"
             )
 
+        if self.engine_mode not in VALID_ENGINE_MODES:
+            errors.append(
+                f"ENGINE_MODE tidak valid: {self.engine_mode!r}. "
+                f"Pilihan valid: {sorted(VALID_ENGINE_MODES)}"
+            )
+
+        if self.min_rr_ratio < 1.0:
+            errors.append("MIN_RR_RATIO minimal 1.0 (disarankan 2.0 untuk 1:2).")
+
+        if self.confirmed_expiry_minutes < 5:
+            errors.append("CONFIRMED_EXPIRY_MINUTES minimal 5 menit.")
+        if self.confirmed_max_expiry_minutes < self.confirmed_expiry_minutes:
+            errors.append(
+                "CONFIRMED_MAX_EXPIRY_MINUTES harus >= CONFIRMED_EXPIRY_MINUTES."
+            )
+
         if self.default_max_spread_points <= 0:
             errors.append("DEFAULT_MAX_SPREAD_POINTS harus lebih besar dari 0.")
 
@@ -413,7 +460,7 @@ class AppConfig:
                 )
 
         if require_live_credentials:
-            if _is_placeholder(self.gemini_api_key):
+            if self.engine_mode == "gemini" and _is_placeholder(self.gemini_api_key):
                 errors.append(
                     "GEMINI_API_KEY belum diisi atau masih berupa placeholder."
                 )
@@ -501,6 +548,42 @@ def load_config(
             "DEFAULT_MAX_SPREAD_POINTS", os.getenv("DEFAULT_MAX_SPREAD_POINTS"), 30.0
         ),
         max_spread_points_map=_parse_spread_map(os.getenv("MAX_SPREAD_POINTS_JSON")),
+        engine_mode=os.getenv("ENGINE_MODE", "smc").strip().lower() or "smc",
+        min_rr_ratio=_parse_float("MIN_RR_RATIO", os.getenv("MIN_RR_RATIO"), 2.0),
+        proximity_atr_multiplier=_parse_float(
+            "PROXIMITY_ATR_MULTIPLIER", os.getenv("PROXIMITY_ATR_MULTIPLIER"), 2.5
+        ),
+        sl_atr_buffer_multiplier=_parse_float(
+            "SL_ATR_BUFFER_MULTIPLIER", os.getenv("SL_ATR_BUFFER_MULTIPLIER"), 0.35
+        ),
+        max_entry_drift_atr=_parse_float(
+            "MAX_ENTRY_DRIFT_ATR", os.getenv("MAX_ENTRY_DRIFT_ATR"), 2.0
+        ),
+        max_sl_pips_btc=_parse_float(
+            "MAX_SL_PIPS_BTC", os.getenv("MAX_SL_PIPS_BTC"), 600.0
+        ),
+        warning_expiry_minutes=_parse_int(
+            "WARNING_EXPIRY_MINUTES", os.getenv("WARNING_EXPIRY_MINUTES"), 180
+        ),
+        confirmed_expiry_minutes=_parse_int(
+            "CONFIRMED_EXPIRY_MINUTES", os.getenv("CONFIRMED_EXPIRY_MINUTES"), 15
+        ),
+        confirmed_max_expiry_minutes=_parse_int(
+            "CONFIRMED_MAX_EXPIRY_MINUTES", os.getenv("CONFIRMED_MAX_EXPIRY_MINUTES"), 30
+        ),
+        signals_db_file=os.getenv("SIGNALS_DB_FILE", "logs/signals_history.db").strip()
+        or "logs/signals_history.db",
+        enable_news_filter=_parse_bool(os.getenv("ENABLE_NEWS_FILTER"), True),
+        news_window_minutes=_parse_int(
+            "NEWS_WINDOW_MINUTES", os.getenv("NEWS_WINDOW_MINUTES"), 30
+        ),
+        news_cache_file=os.getenv(
+            "NEWS_CACHE_FILE", "logs/economic_news_cache.json"
+        ).strip()
+        or "logs/economic_news_cache.json",
+        apply_news_filter_to_btc=_parse_bool(
+            os.getenv("APPLY_NEWS_FILTER_TO_BTC"), False
+        ),
         schedule_interval_minutes=_parse_int(
             "SCHEDULE_INTERVAL_MINUTES", os.getenv("SCHEDULE_INTERVAL_MINUTES"), 5
         ),

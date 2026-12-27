@@ -26,6 +26,8 @@ import requests
 
 from config import AppConfig
 from gemini_analyst import AnalysisResult
+from signal_manager import SignalStatusEvent, TrackedSignal
+from smc_strategy import StrategyEvaluation
 
 logger = logging.getLogger(__name__)
 
@@ -363,6 +365,191 @@ class TelegramNotifier:
     def send_text(self, chat_id: str, html_text: str) -> bool:
         """Mengirim pesan teks HTML singkat ke satu Chat ID (untuk balasan perintah)."""
         return self.send_text_with_id(chat_id, html_text) is not None
+
+    # ------------------------------------------------------------------
+    # FORMAT NOTIFIKASI BAHASA INDONESIA – SMC MULTI-TIMEFRAME (K, L, M)
+    # ------------------------------------------------------------------
+    def format_smc_event_message(self, event: SignalStatusEvent) -> str:
+        """Memformat notifikasi 2 tahap & 8 perubahan status (Bagian K, L, M)."""
+        sig = event.signal
+        digits = sig.digits
+        pair = _escape_html(sig.pair)
+        now_price = _format_price(event.current_price, digits)
+        entry_low = _format_price(sig.entry_low, digits)
+        entry_high = _format_price(sig.entry_high, digits)
+        opt_entry = _format_price(sig.optimal_entry, digits)
+        sl_str = _format_price(sig.stop_loss, digits) if sig.stop_loss > 0 else "Menunggu struktur swing M5"
+        tp1_str = _format_price(sig.tp1, digits)
+        tp2_str = _format_price(sig.tp2, digits)
+        spread_str = f"{event.spread_points:.1f} poin"
+        wib_time = _escape_html(event.event_time_wib_str)
+
+        ext_line = ""
+        if sig.extended_target is not None and sig.extended_target > 0:
+            ext_line = f"\nTarget Lanjutan H4: <code>{_format_price(sig.extended_target, digits)}</code>"
+
+        # 1. PERINGATAN POTENSI ENTRY (Bagian K)
+        if event.event_type == "PERINGATAN_POTENSI":
+            ev = event.evaluation
+            dist_str = "-"
+            if ev is not None and ev.distance_to_zone_price is not None:
+                dist_str = f"{ev.distance_to_zone_price:.{digits}f} (~{ev.distance_to_zone_pips:.1f} pip)"
+            message = (
+                f"🟡 <b>PERINGATAN POTENSI ENTRY {pair}</b>\n\n"
+                f"<b>Arah Potensial:</b> {_escape_html(sig.direction)}\n"
+                f"<b>Harga Saat Ini:</b> <code>{now_price}</code>\n\n"
+                f"<b>AREA POTENSIAL ENTRY:</b>\n"
+                f"<code>{entry_low} – {entry_high}</code>\n\n"
+                f"<b>ANALISIS MULTI TIMEFRAME:</b>\n"
+                f"H4: {_escape_html(sig.h4_summary)}\n"
+                f"H1: {_escape_html(sig.h1_summary)} teridentifikasi\n"
+                f"M5: Menunggu konfirmasi\n\n"
+                f"<b>Target Potensial:</b> TP1 <code>{tp1_str}</code> | TP2 <code>{tp2_str}</code>{ext_line}\n"
+                f"<b>Stop Loss Estimasi:</b> <code>{sl_str}</code>\n"
+                f"<b>Jarak Menuju Area:</b> <code>{_escape_html(dist_str)}</code>\n\n"
+                f"<b>STATUS: MENUNGGU KONFIRMASI</b>\n\n"
+                f"<b>Keterangan:</b>\n"
+                f"Harga sedang mendekati area potensial. Belum disarankan membuka posisi "
+                f"sebelum seluruh konfirmasi M5 terpenuhi.\n\n"
+                f"<i>Waktu: {wib_time} | Spread: {_escape_html(spread_str)} | ID: {sig.signal_id}</i>"
+            )
+            return message[:TELEGRAM_MAX_MESSAGE_LENGTH]
+
+        # 2. SINYAL ENTRY TERKONFIRMASI (Bagian L)
+        if event.event_type == "TERKONFIRMASI":
+            icon = "🟢" if sig.direction == "BELI" else "🔴"
+            rr_text = (
+                f"1:{sig.rr_tp1:.2f} (TP1) | 1:{sig.rr_tp2:.2f} (TP2)"
+                if sig.rr_tp2 > sig.rr_tp1
+                else f"1:{sig.rr_tp1:.2f}"
+            )
+            message = (
+                f"{icon} <b>SINYAL {_escape_html(sig.direction)} {pair}</b>\n\n"
+                f"<b>HARGA ENTRY (Area Zero-Floating):</b>\n"
+                f"<code>{entry_low} – {entry_high}</code> (Optimal: <code>{opt_entry}</code>)\n\n"
+                f"<b>STOP LOSS:</b>\n"
+                f"<code>{sl_str}</code> (~{sig.sl_pips:.1f} pip)\n\n"
+                f"<b>TARGET KEUNTUNGAN:</b>\n"
+                f"TP1: <code>{tp1_str}</code> (~{sig.tp1_pips:.1f} pip)\n"
+                f"TP2: <code>{tp2_str}</code> (~{sig.tp2_pips:.1f} pip){ext_line}\n\n"
+                f"<b>ANALISIS MULTI TIMEFRAME:</b>\n"
+                f"H4: {_escape_html(sig.h4_summary)}\n"
+                f"H1: {_escape_html(sig.h1_summary)}\n"
+                f"M5: {_escape_html(sig.m5_summary)}\n"
+                f"Konfirmasi: {_escape_html(sig.confirmation_label)}\n\n"
+                f"<b>RASIO RISIKO DAN KEUNTUNGAN:</b>\n"
+                f"<code>{rr_text}</code>\n\n"
+                f"<b>STATUS: TERKONFIRMASI – SIAP DIEKSEKUSI</b>\n\n"
+                f"Waktu Sinyal: <code>{wib_time}</code>\n"
+                f"Harga Saat Pengiriman: <code>{now_price}</code>\n"
+                f"Spread: <code>{_escape_html(spread_str)}</code>\n"
+                f"<i>Masa berlaku entry: {self.config.confirmed_expiry_minutes} mnt "
+                f"(maks {self.config.confirmed_max_expiry_minutes} mnt jika valid) | ID: {sig.signal_id}</i>"
+            )
+            return message[:TELEGRAM_MAX_MESSAGE_LENGTH]
+
+        # 3-8. NOTIFIKASI PERUBAHAN STATUS (Bagian M)
+        status_headers = {
+            "AKTIF": ("✅", "HARGA MEMASUKI AREA ENTRY (AKTIF)"),
+            "DIBATALKAN": ("⚠️", "SINYAL DIBATALKAN"),
+            "KEDALUWARSA": ("⌛", "SINYAL KEDALUWARSA"),
+            "TP1_TERCAPAI": ("🎯", "TARGET PERTAMA (TP1) TERCAPAI"),
+            "TP2_TERCAPAI": ("🏆", "TARGET KEDUA (TP2) TERCAPAI"),
+            "SL_TERSENTUH": ("🛑", "STOP LOSS TERSENTUH"),
+        }
+        icon, title = status_headers.get(event.event_type, ("ℹ️", event.event_type))
+        message = (
+            f"{icon} <b>{title} — {pair} ({_escape_html(sig.direction)})</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"💵 <b>Harga Aktual:</b> <code>{now_price}</code>\n"
+            f"📍 <b>Area Entry:</b> <code>{entry_low} – {entry_high}</code>\n"
+            f"🛑 <b>SL:</b> <code>{sl_str}</code> | 🎯 <b>TP1:</b> <code>{tp1_str}</code> | 🏆 <b>TP2:</b> <code>{tp2_str}</code>\n\n"
+            f"📝 <b>Keterangan:</b>\n{_escape_html(event.reason or sig.notes)}\n\n"
+            f"<i>Waktu: {wib_time} | ID: {sig.signal_id}</i>"
+        )
+        return message[:TELEGRAM_MAX_MESSAGE_LENGTH]
+
+    def format_smc_snapshot_message(
+        self,
+        ev: StrategyEvaluation,
+        active_signals: list[TrackedSignal],
+    ) -> str:
+        """Memformat ringkasan status on-demand (/analisa) ketika belum ada event baru."""
+        digits = ev.digits
+        pair = _escape_html(ev.pair)
+        price_str = _format_price(ev.current_price, digits)
+        h1_text = (
+            f"{ev.h1_zone.zone_type} (<code>{_format_price(ev.h1_zone.zone_low, digits)} – "
+            f"{_format_price(ev.h1_zone.zone_high, digits)}</code>)"
+            if ev.h1_zone
+            else "Belum ada area H1 valid"
+        )
+        m5_text = ev.m5.detail_reason if ev.m5 else "Menunggu harga mendekati area H1"
+        active_block = ""
+        if active_signals:
+            lines = [
+                f"• <code>{s.signal_id}</code> — <b>{s.direction}</b> ({s.status}) | "
+                f"Entry <code>{_format_price(s.entry_low, s.digits)}–{_format_price(s.entry_high, s.digits)}</code>"
+                for s in active_signals[:2]
+            ]
+            active_block = "\n\n📌 <b>Sinyal Sedang Dipantau:</b>\n" + "\n".join(lines)
+
+        return (
+            f"🔎 <b>PEMANTAUAN PASAR {pair} (H4 → H1 → M5)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"💵 <b>Harga Aktual:</b> <code>{price_str}</code> | <b>Spread:</b> {ev.spread_points:.1f} poin\n"
+            f"🧭 <b>H4:</b> {_escape_html(ev.h4.structure_label)}\n"
+            f"📐 <b>H1:</b> {h1_text}\n"
+            f"⏱️ <b>M5:</b> {_escape_html(m5_text)}\n\n"
+            f"<b>STATUS: MENUNGGU SETUP VALID</b>\n"
+            f"💡 <b>Ringkasan:</b> {_escape_html(ev.summary_reason)}"
+            f"{active_block}\n\n"
+            f"<i>Candle M5: {_escape_html(ev.candle_time_wib)} | Sumber: {_escape_html(ev.source)}</i>"
+        )
+
+    def broadcast_html(
+        self,
+        html_text: str,
+        dry_run: bool = False,
+        target_chat_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Mengirim pesan HTML ke seluruh penerima terdaftar dengan retry & isolasi error."""
+        recipients = (
+            list(target_chat_ids)
+            if target_chat_ids is not None
+            else list(self.config.telegram_chat_ids)
+        )
+        if dry_run:
+            return {
+                "sent": False,
+                "dry_run": True,
+                "target_chat_ids": recipients,
+                "message": html_text,
+            }
+        if not self.config.telegram_bot_token or not recipients:
+            raise ValueError(
+                "TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID wajib diisi di file .env."
+            )
+
+        delivered: list[str] = []
+        failed: dict[str, str] = {}
+        for cid in recipients:
+            msg_id = self.send_text_with_id(cid, html_text)
+            if msg_id is not None:
+                delivered.append(cid)
+            else:
+                failed[cid] = "Gagal mengirim pesan Telegram"
+
+        if not delivered:
+            raise RuntimeError(f"Gagal mengirim notifikasi ke semua penerima ({failed})")
+
+        return {
+            "sent": True,
+            "dry_run": False,
+            "delivered_chat_ids": delivered,
+            "failed_chat_ids": failed,
+            "message": html_text,
+        }
 
     def delete_message(self, chat_id: str, message_id: int | str) -> bool:
         """Menghapus pesan Telegram (mis. pesan loading sementara) secara otomatis."""

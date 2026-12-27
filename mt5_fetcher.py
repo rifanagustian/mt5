@@ -190,8 +190,8 @@ class MT5Fetcher:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.disconnect()
 
-    def connect(self) -> bool:
-        """Membuka koneksi read-only ke terminal MT5 (dilewati untuk yfinance/CSV)."""
+    def connect(self, max_retries: int = 3) -> bool:
+        """Membuka koneksi read-only ke terminal MT5 dengan koneksi ulang otomatis."""
         if self._mode != "MT5_LIVE" or self._mt5 is None:
             logger.info("Melewati koneksi MT5 live (sumber aktif: %s).", self._mode)
             return False
@@ -207,14 +207,47 @@ class MT5Fetcher:
             init_kwargs["password"] = self.config.mt5_password
             init_kwargs["server"] = self.config.mt5_server
 
-        initialized = self._mt5.initialize(**init_kwargs)
-        if not initialized:
+        for attempt in range(1, max(1, max_retries) + 1):
+            initialized = self._mt5.initialize(**init_kwargs)
+            if initialized:
+                self._connected = True
+                logger.info("Koneksi MT5 read-only berhasil dibuka (percobaan %d).", attempt)
+                return True
             err = self._mt5.last_error()
-            logger.error("Gagal menginisialisasi terminal MT5: %s", err)
-            return False
+            logger.warning(
+                "Gagal menginisialisasi terminal MT5 (percobaan %d/%d): %s",
+                attempt,
+                max_retries,
+                err,
+            )
+            try:
+                self._mt5.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+            if attempt < max_retries:
+                import time as _time
+                _time.sleep(1.5 * attempt)
 
-        self._connected = True
-        logger.info("Koneksi MT5 read-only berhasil dibuka.")
+        logger.error("Koneksi MT5 gagal setelah %d percobaan.", max_retries)
+        return False
+
+    def ensure_connected(self, probe_pair: str | None = None) -> bool:
+        """Memastikan koneksi MT5 tetap hidup; otomatis menyambung ulang jika terputus."""
+        if self._mode != "MT5_LIVE" or self._mt5 is None:
+            return False
+        if not self._connected:
+            return self.connect()
+        # Uji kesehatan koneksi secara read-only via symbol_info_tick
+        if probe_pair:
+            tick = self._mt5.symbol_info_tick(probe_pair)
+            if tick is not None:
+                return True
+            logger.warning(
+                "Koneksi MT5 tampak terputus saat memeriksa tick %s; mencoba koneksi ulang...",
+                probe_pair,
+            )
+            self.disconnect()
+            return self.connect()
         return True
 
     def disconnect(self) -> None:
@@ -377,7 +410,7 @@ class MT5Fetcher:
         count: int,
     ) -> SymbolMarketData:
         """Mengambil data langsung dari terminal MT5 secara strictly read-only."""
-        if not self._connected and not self.connect():
+        if not self.ensure_connected(probe_pair=pair):
             raise RuntimeError(
                 f"Tidak dapat terhubung ke MT5 untuk mengambil data {pair} {timeframe}."
             )

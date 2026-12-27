@@ -36,6 +36,9 @@ from config import AppConfig, ConfigValidationError, load_config
 from feature_engine import FeatureEngine
 from gemini_analyst import GeminiAnalyst
 from mt5_fetcher import MT5Fetcher
+from news_filter import EconomicNewsFilter
+from signal_manager import SignalLifecycleManager
+from smc_strategy import SMCSniperStrategy
 from telegram_bot_controller import TelegramCommandListener
 from telegram_notifier import TelegramNotifier
 
@@ -142,7 +145,136 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Paksa pembacaan data pasar dari file CSV lokal.",
     )
+    parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="Tampilkan laporan statistik & evaluasi performa sinyal lalu keluar.",
+    )
     return parser.parse_args()
+
+
+def run_smc_cycle(
+    config: AppConfig,
+    fetcher: MT5Fetcher,
+    strategy: SMCSniperStrategy,
+    news_filter: EconomicNewsFilter,
+    signal_manager: SignalLifecycleManager,
+    notifier: TelegramNotifier,
+    dry_run: bool,
+    logger: logging.Logger,
+    force: bool = False,
+    target_chat_ids: list[str] | None = None,
+    analysis_lock: threading.Lock | None = None,
+) -> dict[str, int]:
+    """Menjalankan satu siklus algoritmik SMC Zero-Floating (H4 -> H1 -> M5 + 8 Status)."""
+    stats = {"processed": 0, "sent": 0, "skipped": 0, "errors": 0}
+    start_time = time.monotonic()
+
+    lock = analysis_lock or threading.Lock()
+    with lock:
+        logger.info(
+            "Memulai siklus SMC MTF | Pairs=%s | Sumber=%s | DryRun=%s | Force=%s",
+            config.pairs,
+            fetcher.active_source,
+            dry_run,
+            force,
+        )
+
+        for pair in config.pairs:
+            if _SHUTDOWN_EVENT.is_set():
+                logger.info("Siklus dihentikan lebih awal karena sinyal shutdown.")
+                return stats
+
+            try:
+                max_spread = config.get_max_spread_points(pair)
+                h4_raw = fetcher.fetch_ohlcv(pair, "H4", config.candle_count)
+                h1_raw = fetcher.fetch_ohlcv(pair, "H1", config.candle_count)
+                m5_raw = fetcher.fetch_ohlcv(pair, config.entry_timeframe, config.candle_count)
+
+                # Filter berita berdampak tinggi (USD High-Impact News)
+                news_safe, news_reason = news_filter.check_pair(
+                    pair, allow_network=not fetcher.is_csv_fallback
+                )
+
+                evaluation = strategy.evaluate(
+                    h4_data=h4_raw,
+                    h1_data=h1_raw,
+                    m5_data=m5_raw,
+                    max_spread_points=max_spread,
+                    news_safe=news_safe,
+                    news_reason=news_reason,
+                )
+
+                # Gunakan high/low candle M5 terbaru agar sentuhan entry/TP/SL akurat
+                last_bar = m5_raw.ohlcv.iloc[-1]
+                bar_high = float(last_bar["high"])
+                bar_low = float(last_bar["low"])
+
+                events = signal_manager.process_cycle(
+                    evaluation=evaluation,
+                    bar_high=bar_high,
+                    bar_low=bar_low,
+                )
+
+                stats["processed"] += 1
+                for ev in events:
+                    html_msg = notifier.format_smc_event_message(ev)
+                    outcome = notifier.broadcast_html(
+                        html_msg,
+                        dry_run=dry_run,
+                        target_chat_ids=target_chat_ids,
+                    )
+                    if outcome.get("sent"):
+                        stats["sent"] += 1
+                    if dry_run:
+                        logger.info(
+                            "Preview Event SMC [%s | %s]:\n%s",
+                            pair,
+                            ev.event_type,
+                            html_msg,
+                        )
+
+                # Jika dipicu manual (/analisa atau /start) dan tidak ada event baru,
+                # tetap kirim ringkasan kondisi H4/H1/M5 terkini agar pengguna tahu status pasar
+                if force and not events:
+                    active_sigs = signal_manager.get_active_signals(pair)
+                    snap_msg = notifier.format_smc_snapshot_message(evaluation, active_sigs)
+                    outcome = notifier.broadcast_html(
+                        snap_msg,
+                        dry_run=dry_run,
+                        target_chat_ids=target_chat_ids,
+                    )
+                    if outcome.get("sent"):
+                        stats["sent"] += 1
+                    if dry_run:
+                        logger.info("Preview Snapshot SMC [%s]:\n%s", pair, snap_msg)
+                elif not events:
+                    stats["skipped"] += 1
+                    logger.info(
+                        "SMC %s: %s (stage=%s, H4=%s)",
+                        pair,
+                        evaluation.summary_reason,
+                        evaluation.stage,
+                        evaluation.h4.direction,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                stats["errors"] += 1
+                logger.exception(
+                    "Terjadi kesalahan saat memproses siklus SMC %s: %s",
+                    pair,
+                    exc,
+                )
+
+    elapsed = time.monotonic() - start_time
+    logger.info(
+        "Siklus SMC selesai dalam %.2f detik | Diproses=%d | Terkirim=%d | Dilewati=%d | Error=%d",
+        elapsed,
+        stats["processed"],
+        stats["sent"],
+        stats["skipped"],
+        stats["errors"],
+    )
+    return stats
 
 
 def run_analysis_cycle(
@@ -310,10 +442,68 @@ def main() -> int:
 
     fetcher = MT5Fetcher(config)
     feature_engine = FeatureEngine()
-    analyst = GeminiAnalyst(config)
+    analyst = GeminiAnalyst(config) if config.engine_mode == "gemini" else None
+    smc_strategy = SMCSniperStrategy(
+        proximity_atr_multiplier=config.proximity_atr_multiplier,
+        sl_atr_buffer_multiplier=config.sl_atr_buffer_multiplier,
+        min_rr_ratio=config.min_rr_ratio,
+        max_entry_drift_atr=config.max_entry_drift_atr,
+        max_sl_pips_map={
+            "XAUUSD": config.max_sl_pips,
+            "BTCUSD": config.max_sl_pips_btc,
+        },
+        default_max_sl_pips=config.max_sl_pips,
+        recommended_lot_size=config.recommended_lot_size,
+    )
+    news_filter = EconomicNewsFilter(
+        enabled=config.enable_news_filter,
+        window_minutes=config.news_window_minutes,
+        cache_file=config.news_cache_file,
+        apply_to_btc=config.apply_news_filter_to_btc,
+    )
+    signal_manager = SignalLifecycleManager(
+        db_path=config.signals_db_file,
+        warning_expiry_minutes=config.warning_expiry_minutes,
+        confirmed_expiry_minutes=config.confirmed_expiry_minutes,
+        confirmed_max_expiry_minutes=config.confirmed_max_expiry_minutes,
+    )
     notifier = TelegramNotifier(config)
     analysis_lock = threading.Lock()
     controller: TelegramCommandListener | None = None
+
+    if args.stats:
+        print(signal_manager.format_performance_report_html())
+        return 0
+
+    def _run_cycle(force_flag: bool, target_ids: list[str] | None = None, update_st: bool = True) -> dict[str, int]:
+        if config.engine_mode == "smc":
+            return run_smc_cycle(
+                config=config,
+                fetcher=fetcher,
+                strategy=smc_strategy,
+                news_filter=news_filter,
+                signal_manager=signal_manager,
+                notifier=notifier,
+                dry_run=args.dry_run,
+                logger=logger,
+                force=force_flag,
+                target_chat_ids=target_ids,
+                analysis_lock=analysis_lock,
+            )
+        assert analyst is not None
+        return run_analysis_cycle(
+            config=config,
+            fetcher=fetcher,
+            feature_engine=feature_engine,
+            analyst=analyst,
+            notifier=notifier,
+            dry_run=args.dry_run,
+            logger=logger,
+            force=force_flag,
+            target_chat_ids=target_ids,
+            update_state=update_st,
+            analysis_lock=analysis_lock,
+        )
 
     try:
         fetcher.connect()
@@ -321,19 +511,7 @@ def main() -> int:
         # Callback on-demand ketika user mengirim /start, /on, atau /analisa di Telegram
         # Hasil analisis langsung dikirim ke seluruh penerima Telegram terdaftar
         def _handle_analyze_now(_reply_chat_id: str) -> None:
-            run_analysis_cycle(
-                config=config,
-                fetcher=fetcher,
-                feature_engine=feature_engine,
-                analyst=analyst,
-                notifier=notifier,
-                dry_run=args.dry_run,
-                logger=logger,
-                force=True,
-                target_chat_ids=None,
-                update_state=False,
-                analysis_lock=analysis_lock,
-            )
+            _run_cycle(force_flag=True, target_ids=None, update_st=False)
 
         def _get_status_info() -> dict[str, Any]:
             state_key = notifier._state_key(config.pairs[0], "H4/H1 -> M5")
@@ -342,6 +520,9 @@ def main() -> int:
                 "source": fetcher.active_source,
                 "last_candle_time": last_candle,
             }
+
+        def _get_stats_report() -> str:
+            return signal_manager.format_performance_report_html()
 
         if args.once:
             already_analyzed = False
@@ -354,6 +535,7 @@ def main() -> int:
                     notifier=notifier,
                     on_analyze_now=_handle_analyze_now,
                     get_status_info=_get_status_info,
+                    get_stats_report=_get_stats_report,
                     shutdown_event=_SHUTDOWN_EVENT,
                 )
                 actions = controller.poll_once()
@@ -363,29 +545,9 @@ def main() -> int:
                 is_active = controller.is_enabled
 
             if args.force and not already_analyzed:
-                run_analysis_cycle(
-                    config=config,
-                    fetcher=fetcher,
-                    feature_engine=feature_engine,
-                    analyst=analyst,
-                    notifier=notifier,
-                    dry_run=args.dry_run,
-                    logger=logger,
-                    force=True,
-                    analysis_lock=analysis_lock,
-                )
+                _run_cycle(force_flag=True)
             elif is_active and not already_analyzed:
-                run_analysis_cycle(
-                    config=config,
-                    fetcher=fetcher,
-                    feature_engine=feature_engine,
-                    analyst=analyst,
-                    notifier=notifier,
-                    dry_run=args.dry_run,
-                    logger=logger,
-                    force=False,
-                    analysis_lock=analysis_lock,
-                )
+                _run_cycle(force_flag=False)
             elif not is_active:
                 logger.info(
                     "Siklus otomatis dilewati karena status sistem sedang OFF (/off)."
@@ -409,14 +571,16 @@ def main() -> int:
                 notifier=notifier,
                 on_analyze_now=_handle_analyze_now,
                 get_status_info=_get_status_info,
+                get_stats_report=_get_stats_report,
                 shutdown_event=_SHUTDOWN_EVENT,
             )
             controller.start()
 
         poll_seconds = config.poll_interval_seconds
         logger.info(
-            "Monitor pasar 24/7 aktif (cek candle setiap %d detik | perintah Telegram real-time: %s). "
+            "Monitor pasar 24/7 aktif (mode=%s | cek setiap %d detik | perintah Telegram real-time: %s). "
             "Tekan Ctrl+C untuk berhenti.",
+            config.engine_mode.upper(),
             poll_seconds,
             "AKTIF" if controller is not None else "NONAKTIF",
         )
@@ -424,17 +588,7 @@ def main() -> int:
         while not _SHUTDOWN_EVENT.is_set():
             is_active = controller.is_enabled if controller is not None else True
             if is_active:
-                run_analysis_cycle(
-                    config=config,
-                    fetcher=fetcher,
-                    feature_engine=feature_engine,
-                    analyst=analyst,
-                    notifier=notifier,
-                    dry_run=args.dry_run,
-                    logger=logger,
-                    force=False,
-                    analysis_lock=analysis_lock,
-                )
+                _run_cycle(force_flag=False)
             else:
                 logger.debug("Pemantauan otomatis dijeda (OFF); menunggu perintah /on atau /start.")
 
