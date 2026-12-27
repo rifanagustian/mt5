@@ -594,6 +594,7 @@ async function callGeminiStockity(env, summaryObj) {
 }
 
 const STOCKITY_MIN_SAFE_SCORE = 65;
+const STOCKITY_AUTO_EXCELLENT_SCORE = 75; // Kirim otomatis HANYA jika rekomendasi SANGAT BAGUS (skor >= 75)
 const STOCKITY_SIGNAL_COOLDOWN_MS = 5 * 60 * 1000; // 5 menit (sesuai expiry 5 mnt agar tidak dobel sinyal)
 const STOCKITY_KV_HEARTBEAT_MS = 10 * 60 * 1000; // Simpan status heartbeat max tiap 10 menit (hemat kuota tulis KV)
 const STOCKITY_WATCH_KV_KEY = "stockity_auto_watch";
@@ -606,10 +607,10 @@ function formatWibTime(dateObj) {
   return `${hh}:${mm} WIB`;
 }
 
-export function isStockitySignalSafe(analysis) {
+export function isStockitySignalSafe(analysis, minScore = STOCKITY_MIN_SAFE_SCORE) {
   const score = Math.max(0, Math.min(100, Number((analysis && analysis.confidence_score) || 0)));
   const rawSig = String((analysis && analysis.signal) || "WAIT").toUpperCase();
-  return score >= STOCKITY_MIN_SAFE_SCORE && (rawSig === "BUY" || rawSig === "NAIK" || rawSig === "SELL" || rawSig === "TURUN");
+  return score >= minScore && (rawSig === "BUY" || rawSig === "NAIK" || rawSig === "SELL" || rawSig === "TURUN");
 }
 
 function formatZoneRange(z, digits) {
@@ -671,11 +672,11 @@ export function formatStockityMessage(
   const supStr = supportList.length ? supportList.slice(0, 2).join(" | ") : "-";
   const resStr = resistanceList.length ? resistanceList.slice(0, 2).join(" | ") : "-";
 
-  // Skenario 1: Sinyal JELEK / LEMAH (< 65 atau WAIT) -> Larang BUY/SELL + tunggu sinyal aman otomatis
+  // Skenario 1: Sinyal JELEK / LEMAH (< 65 atau WAIT) -> Larang BUY/SELL + tunggu sinyal sangat bagus otomatis
   if (!isSafe) {
     const autoWatchNote = hasAutoWatch
-      ? `\n\n🔔 <b>Auto-Pantau 24/7 AKTIF:</b> Jangan entry dulu ya — nanti setiap ada sinyal Support/Resistance yang <b>AMAN (skor ≥ ${STOCKITY_MIN_SAFE_SCORE})</b>, saya akan langsung mengirimkannya otomatis ke sini.`
-      : `\n\nℹ️ <i>Pastikan <code>STOCKITY_CHAT_ID</code> &amp; KV <code>STOCKITY_STATE</code> aktif di Cloudflare agar sinyal Support/Resistance langsung terkirim otomatis.</i>`;
+      ? `\n\n🔔 <b>Auto-Pantau 24/7 AKTIF:</b> Jangan entry dulu ya — nanti begitu ada rekomendasi sinyal <b>SANGAT BAGUS (skor ≥ ${STOCKITY_AUTO_EXCELLENT_SCORE})</b>, saya akan langsung mengirimkannya otomatis ke sini.`
+      : `\n\nℹ️ <i>Pastikan <code>STOCKITY_CHAT_ID</code> &amp; KV <code>STOCKITY_STATE</code> aktif di Cloudflare agar sinyal sangat bagus langsung terkirim otomatis.</i>`;
 
     return (
       `⚡ <b>STOCKITY CRYPTO — ${escapeHtml(pairLabel)} (1m | Exp ${expiry} mnt)</b>\n` +
@@ -698,8 +699,12 @@ export function formatStockityMessage(
       ? `🟢 <b>PILIHAN: BUY (NAIK)</b> — <b>${expiry} mnt</b>`
       : `🔴 <b>PILIHAN: SELL (TURUN)</b> — <b>${expiry} mnt</b>`;
   const autoHeader = isAutoAlert
-    ? "🔔 <b>SINYAL OTOMATIS SUPPORT / RESISTANCE!</b>\n"
+    ? "🔥 <b>REKOMENDASI SANGAT BAGUS — SINYAL OTOMATIS!</b>\n"
     : "";
+  const strengthLabel =
+    score >= STOCKITY_AUTO_EXCELLENT_SCORE
+      ? `🔥 SANGAT BAGUS (${score}/100)`
+      : `✅ AMAN &amp; KUAT (${score}/100)`;
 
   return (
     `${autoHeader}` +
@@ -707,7 +712,7 @@ export function formatStockityMessage(
     `--------------------------\n\n` +
     `🕐 <b>Jam Entry:</b> <code>${entryTimeWib}</code>\n` +
     `${signalLine}\n` +
-    `✅ <b>Kekuatan:</b> AMAN &amp; KUAT (${score}/100)\n\n` +
+    `<b>Kekuatan:</b> ${strengthLabel}\n\n` +
     `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(digits)}</code>\n` +
     `🧱 <b>Area Support:</b> <code>${escapeHtml(supStr)}</code>\n` +
     `🚧 <b>Area Resistance:</b> <code>${escapeHtml(resStr)}</code>\n\n` +
@@ -885,7 +890,7 @@ async function checkStockityAutoWatch(env, scheduledMinute = 0) {
     market
   );
 
-  if (isStockitySignalSafe(analysis)) {
+  if (isStockitySignalSafe(analysis, STOCKITY_AUTO_EXCELLENT_SCORE)) {
     const msg = formatStockityMessage(
       analysis,
       m15,
@@ -904,7 +909,7 @@ async function checkStockityAutoWatch(env, scheduledMinute = 0) {
       lastAutoScore: Number(analysis.confidence_score || 0),
       lastAutoSignal: String(analysis.signal || "BUY"),
     });
-    console.log("Stockity auto-scan: sinyal AMAN terkirim otomatis ke", chatId);
+    console.log("Stockity auto-scan: sinyal SANGAT BAGUS terkirim otomatis ke", chatId);
   } else {
     // Hemat kuota tulis KV (free tier 1.000/hari): update heartbeat max tiap 10 menit
     const lastHeartbeat = Number((state && state.lastGeminiCheckAtMs) || 0);
@@ -1017,7 +1022,7 @@ async function handleTelegramUpdate(update, env) {
       env,
       chatId,
       `🟢 <b>Auto-Sinyal Stockity AKTIF 24/7 (${escapeHtml(asset.display)})!</b>\n` +
-        "Setiap kali muncul sinyal Support/Resistance yang AMAN (skor ≥ 65), saya akan langsung mengirimkannya otomatis ke sini."
+        `Bot tidak spam per jadwal — hanya kirim otomatis ketika muncul rekomendasi sinyal <b>SANGAT BAGUS (skor ≥ ${STOCKITY_AUTO_EXCELLENT_SCORE})</b>.`
     );
     return;
   }
@@ -1129,6 +1134,7 @@ async function handleTelegramUpdate(update, env) {
           "━━━━━━━━━━━━━━━━━━\n" +
           `⚡ <b>Status MT5:</b> ${badge}\n` +
           "🥇 <b>Pair MT5:</b> <code>XAU/USD, BTC/USD</code> (H4/H1 Tren → M5 S&amp;R + S&amp;D)\n" +
+          "📡 <b>Mode Kirim Otomatis:</b> Hanya saat ada rekomendasi <b>SANGAT BAGUS (skor ≥ 75)</b>\n" +
           `📊 <b>Run MT5 Terakhir:</b> <code>${escapeHtml(runInfo)}</code>` +
           `${stockityStatusBlock}\n` +
           "<b>Perintah Instan (&lt; 1 detik):</b>\n" +

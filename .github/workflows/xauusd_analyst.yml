@@ -80,7 +80,7 @@ jobs:
           TREND_TIMEFRAMES: H4,H1
           ENTRY_TIMEFRAME: M5
           CANDLE_COUNT: "200"
-          MIN_CONFIDENCE_SCORE: "65"
+          MIN_CONFIDENCE_SCORE: "75"
           MIN_TP1_PIPS: "100.0"
           MAX_SAFE_TP_PIPS: "300.0"
           MAX_SL_PIPS: "100.0"
