@@ -30,7 +30,9 @@ Buka Worker Anda → tab **Settings** → **Variables and Secrets** → tambahka
 - `TELEGRAM_BOT_TOKEN` = token `@mt5_trader_bot` Anda
 - `TELEGRAM_CHAT_ID` = daftar Chat ID Anda dipisahkan koma (contoh: `123456789,987654321`)
 - `GITHUB_TOKEN` = token GitHub dari Langkah 1
-- `TELEGRAM_WEBHOOK_SECRET` = buat kata sandi acak sendiri (misal `RahasiaXau2026Aman`)
+- `GEMINI_API_KEY` = API key Gemini Anda *(untuk mode super cepat `/stockity` BTC/USD 2–4 detik)*
+- `STOCKITY_CHAT_ID` = Chat ID khusus pemilik untuk `/stockity` *(privat — tidak masuk ke penerima lain)*
+- `TELEGRAM_WEBHOOK_SECRET` = opsional (kosongkan jika webhook didaftarkan tanpa secret token)
 
 ### 4. Pasang Cron Trigger (Agar Jalan Tepat Tiap 5 Menit)
 Buka Worker Anda → tab **Settings** → **Trigger Events** → **Cron Triggers** → **Add Cron Trigger**:
