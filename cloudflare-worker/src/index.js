@@ -588,8 +588,7 @@ async function callGeminiStockity(env, summaryObj) {
 }
 
 const STOCKITY_MIN_SAFE_SCORE = 65;
-const STOCKITY_COOLDOWN_MINUTES = 10;
-const STOCKITY_WATCH_TTL_MINUTES = 60;
+const STOCKITY_WATCH_TTL_MINUTES = 120;
 const STOCKITY_WATCH_KV_KEY = "stockity_auto_watch";
 
 function formatWibTime(dateObj) {
@@ -628,9 +627,6 @@ export function formatStockityMessage(
   const now = options.now ? new Date(options.now) : new Date();
   const nextMinute = new Date(Math.ceil(now.getTime() / 60000) * 60000);
   const entryTimeWib = formatWibTime(nextMinute);
-  const waitUntilWib = formatWibTime(
-    new Date(now.getTime() + STOCKITY_COOLDOWN_MINUTES * 60 * 1000)
-  );
 
   const supportList =
     Array.isArray(analysis.support_areas) && analysis.support_areas.length
@@ -651,17 +647,16 @@ export function formatStockityMessage(
   const supStr = supportList.length ? supportList.slice(0, 2).join(" | ") : "-";
   const resStr = resistanceList.length ? resistanceList.slice(0, 2).join(" | ") : "-";
 
-  // Skenario 1: Sinyal JELEK / LEMAH (< 65 atau WAIT) -> Larang BUY/SELL + tahan 10 menit!
+  // Skenario 1: Sinyal JELEK / LEMAH (< 65 atau WAIT) -> Larang BUY/SELL + tunggu sinyal aman otomatis
   if (!isSafe) {
     const autoWatchNote = hasAutoWatch
-      ? `\n\n🔔 <b>Auto-Pantau AKTIF:</b> Bot akan otomatis cek ulang setelah <code>${waitUntilWib}</code> dan langsung mengirim sinyal BUY/SELL ketika kondisi sudah <b>AMAN (skor ≥ ${STOCKITY_MIN_SAFE_SCORE})</b>.`
-      : `\n\nℹ️ <i>Aktifkan KV <code>STOCKITY_STATE</code> di Cloudflare agar bot otomatis mengirim sinyal begitu kondisi sudah aman setelah ${waitUntilWib}.</i>`;
+      ? `\n\n🔔 <b>Auto-Pantau AKTIF:</b> Jangan entry dulu ya — nanti begitu kondisi pasar sudah <b>AMAN (skor ≥ ${STOCKITY_MIN_SAFE_SCORE})</b>, saya akan langsung mengirimkan sinyalnya otomatis ke sini.`
+      : `\n\nℹ️ <i>Aktifkan KV <code>STOCKITY_STATE</code> di Cloudflare agar saya bisa langsung mengirim sinyalnya otomatis saat kondisi sudah aman.</i>`;
 
     return (
       `⚡ <b>STOCKITY CRYPTO — ${escapeHtml(pairLabel)} (1m | Exp ${expiry} mnt)</b>\n` +
       `--------------------------\n\n` +
       `⛔ <b>JANGAN BUY MAUPUN SELL!</b>\n` +
-      `⏳ <b>Tahan Entry Sampai:</b> <code>${waitUntilWib}</code> (${STOCKITY_COOLDOWN_MINUTES} menit ke depan)\n` +
       `⚠️ <b>Kondisi Sinyal:</b> JELEK / BERISIKO (Skor ${score}/100 — minimal aman ${STOCKITY_MIN_SAFE_SCORE})\n\n` +
       `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(digits)}</code>\n` +
       `🧱 <b>Area Support:</b> <code>${escapeHtml(supStr)}</code>\n` +
@@ -733,7 +728,6 @@ async function saveStockityWatch(env, chatId, assetKey) {
     chatId: String(chatId),
     assetKey: String(assetKey || "btc"),
     createdAtMs: nowMs,
-    resumeAfterMs: nowMs + STOCKITY_COOLDOWN_MINUTES * 60 * 1000,
     expiresAtMs: nowMs + STOCKITY_WATCH_TTL_MINUTES * 60 * 1000,
   };
   await env.STOCKITY_STATE.put(STOCKITY_WATCH_KV_KEY, JSON.stringify(payload), {
@@ -767,16 +761,10 @@ async function checkStockityAutoWatch(env) {
   if (!watch || !watch.active || !watch.chatId) return;
 
   const nowMs = Date.now();
-  // Kedaluwarsa setelah 60 menit jika pasar tetap tidak aman
+  // Kedaluwarsa otomatis setelah 2 jam jika pasar tetap tidak aman
   if (watch.expiresAtMs && nowMs > watch.expiresAtMs) {
     await clearStockityWatch(env);
-    console.log("Stockity auto-watch berakhir setelah 60 menit tanpa sinyal aman.");
-    return;
-  }
-
-  // Wajib tunggu minimal 10 menit sejak peringatan JANGAN BUY/SELL
-  if (watch.resumeAfterMs && nowMs < watch.resumeAfterMs) {
-    console.log("Stockity auto-watch masih dalam masa jeda 10 menit.");
+    console.log("Stockity auto-watch berakhir setelah 120 menit tanpa sinyal aman.");
     return;
   }
 
