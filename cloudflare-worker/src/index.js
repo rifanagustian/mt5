@@ -405,7 +405,8 @@ function clusterPriceLevels(levels, tolerance, digits = 2) {
   const groups = [[sorted[0]]];
   for (let i = 1; i < sorted.length; i++) {
     const lastGroup = groups[groups.length - 1];
-    if (Math.abs(sorted[i] - lastGroup[lastGroup.length - 1]) <= tolerance) {
+    // Bandingkan terhadap titik awal (anchor) cluster agar tidak melebar berantai (chaining)
+    if (Math.abs(sorted[i] - lastGroup[0]) <= tolerance) {
       lastGroup.push(sorted[i]);
     } else {
       groups.push([sorted[i]]);
@@ -451,7 +452,7 @@ export function analyzeTimeframeCandles(tfLabel, candles, digits = 2) {
     if (isLow) pivots.push(candles[i].low);
   }
   const minTol = Math.pow(10, -digits) * 5;
-  const tolerance = Math.max(atr14 * 0.65, minTol);
+  const tolerance = Math.max(atr14 * 0.5, minTol);
   const clustered = clusterPriceLevels(pivots, tolerance, digits);
   const supports = clustered
     .filter((z) => z.mid <= price)
@@ -546,8 +547,9 @@ async function callGeminiStockity(env, summaryObj) {
   const url = `${GEMINI_API_BASE}/${model}:generateContent?key=${encodeURIComponent(
     env.GEMINI_API_KEY
   )}`;
+  const pairName = (summaryObj && summaryObj.pair) || "BTC/USD";
   const prompt =
-    "Analisis cepat BTC/USD untuk Stockity (Fixed-Time Trade 3-5 menit) fokus pada AREA SUPPORT & RESISTANCE + S&D berikut:\n\n" +
+    `Analisis cepat ${pairName} untuk Stockity (chart 1m, kedaluwarsa 5 menit) fokus pada AREA SUPPORT & RESISTANCE + S&D berikut:\n\n` +
     JSON.stringify(summaryObj) +
     "\n\nKembalikan HANYA JSON valid sesuai skema.";
 
@@ -605,6 +607,21 @@ export function isStockitySignalSafe(analysis) {
   return score >= STOCKITY_MIN_SAFE_SCORE && (rawSig === "BUY" || rawSig === "NAIK" || rawSig === "SELL" || rawSig === "TURUN");
 }
 
+function formatZoneRange(z, digits) {
+  const lo = z.zone_low.toFixed(digits);
+  const hi = z.zone_high.toFixed(digits);
+  return lo === hi ? lo : `${lo} – ${hi}`;
+}
+
+function cleanZoneText(rawText) {
+  const txt = String(rawText || "").trim();
+  const match = txt.match(/^([0-9]+(?:\.[0-9]+)?)\s*[-–—]\s*([0-9]+(?:\.[0-9]+)?)$/);
+  if (match && Number(match[1]) === Number(match[2])) {
+    return match[1];
+  }
+  return txt;
+}
+
 export function formatStockityMessage(
   analysis,
   m15,
@@ -628,21 +645,23 @@ export function formatStockityMessage(
   const nextMinute = new Date(Math.ceil(now.getTime() / 60000) * 60000);
   const entryTimeWib = formatWibTime(nextMinute);
 
-  const supportList =
+  const supportList = (
     Array.isArray(analysis.support_areas) && analysis.support_areas.length
-      ? analysis.support_areas
+      ? analysis.support_areas.map(cleanZoneText)
       : [
-          ...m1.support_zones.map((z) => `${z.zone_low.toFixed(digits)} – ${z.zone_high.toFixed(digits)}`),
-          ...m5.support_zones.map((z) => `${z.zone_low.toFixed(digits)} – ${z.zone_high.toFixed(digits)}`),
-        ].slice(0, 2);
+          ...m1.support_zones.map((z) => formatZoneRange(z, digits)),
+          ...m5.support_zones.map((z) => formatZoneRange(z, digits)),
+        ]
+  ).slice(0, 2);
 
-  const resistanceList =
+  const resistanceList = (
     Array.isArray(analysis.resistance_areas) && analysis.resistance_areas.length
-      ? analysis.resistance_areas
+      ? analysis.resistance_areas.map(cleanZoneText)
       : [
-          ...m1.resistance_zones.map((z) => `${z.zone_low.toFixed(digits)} – ${z.zone_high.toFixed(digits)}`),
-          ...m5.resistance_zones.map((z) => `${z.zone_low.toFixed(digits)} – ${z.zone_high.toFixed(digits)}`),
-        ].slice(0, 2);
+          ...m1.resistance_zones.map((z) => formatZoneRange(z, digits)),
+          ...m5.resistance_zones.map((z) => formatZoneRange(z, digits)),
+        ]
+  ).slice(0, 2);
 
   const supStr = supportList.length ? supportList.slice(0, 2).join(" | ") : "-";
   const resStr = resistanceList.length ? resistanceList.slice(0, 2).join(" | ") : "-";
@@ -821,7 +840,7 @@ async function handleStockityCommand(chatId, env, asset, assetKey = "btc") {
 
     let hasAutoWatch = false;
     if (!isStockitySignalSafe(analysis)) {
-      // Sinyal jelek -> aktifkan jeda 10 menit & pantauan otomatis jika KV terpasang
+      // Sinyal jelek -> aktifkan pantauan otomatis jika KV terpasang
       hasAutoWatch = await saveStockityWatch(env, chatId, assetKey);
     } else {
       // Sinyal sudah aman -> bersihkan watch lama jika ada
@@ -1024,7 +1043,7 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       (async () => {
-        // 1. Jalankan pemantauan otomatis Stockity (jika sebelumnya mendapat sinyal jelek & lewat 10 menit)
+        // 1. Jalankan pemantauan otomatis Stockity (jika sebelumnya mendapat sinyal jelek)
         try {
           await checkStockityAutoWatch(env);
         } catch (err) {
