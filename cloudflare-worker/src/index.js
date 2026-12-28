@@ -425,15 +425,45 @@ function clusterPriceLevels(levels, tolerance, digits = 2) {
 }
 
 export function analyzeTimeframeCandles(tfLabel, candles, digits = 2) {
-  const closes = candles.map((c) => c.close);
-  const last = candles[candles.length - 1];
-  const price = roundPrice(last.close, digits);
+  // Gunakan candle tertutup untuk indikator & konfirmasi (hindari false wick candle berjalan),
+  // sambil tetap membaca harga live terakhir dari candle berjalan.
+  const liveLast = candles[candles.length - 1];
+  const closed = candles.length > 25 ? candles.slice(0, -1) : candles;
+  const lastClosed = closed[closed.length - 1];
+  const prevClosed = closed[closed.length - 2] || lastClosed;
+
+  const closes = closed.map((c) => c.close);
+  const price = roundPrice(liveLast.close, digits);
   const ema9 = roundPrice(calcEma(closes, 9), digits);
   const ema21 = roundPrice(calcEma(closes, 21), digits);
   const ema50 = roundPrice(calcEma(closes, 50), digits);
   const rsi14 = roundPrice(calcRsi14(closes, 14), 2);
-  const atrSeries = calcAtrSeries(candles, 14);
+  const atrSeries = calcAtrSeries(closed, 14);
   const atr14 = roundPrice(atrSeries[atrSeries.length - 1], digits + 1);
+
+  // Bollinger Bands (20, 2) pada candle tertutup
+  const bbWindow = closes.slice(-20);
+  const bbMid = bbWindow.reduce((a, b) => a + b, 0) / bbWindow.length;
+  const bbVar = bbWindow.reduce((acc, v) => acc + Math.pow(v - bbMid, 2), 0) / bbWindow.length;
+  const bbStd = Math.sqrt(bbVar);
+  const bbUpper = roundPrice(bbMid + 2 * bbStd, digits);
+  const bbLower = roundPrice(bbMid - 2 * bbStd, digits);
+
+  // Rasio volume candle tertutup terakhir terhadap rata-rata 20 candle sebelumnya
+  const volSlice = closed.slice(-21, -1).map((c) => Number(c.volume || 0));
+  const avgVol = volSlice.length ? volSlice.reduce((a, b) => a + b, 0) / volSlice.length : 0;
+  const lastVol = Number(lastClosed.volume || 0);
+  const volumeRatio = avgVol > 0 ? roundPrice(lastVol / avgVol, 2) : 1.0;
+
+  // Deteksi Anti-Spike (candle lonjakan ekstrem > 2.8x ATR pada candle tertutup / berjalan)
+  const lastClosedRange = lastClosed.high - lastClosed.low;
+  const prevClosedRange = prevClosed.high - prevClosed.low;
+  const liveRange = liveLast.high - liveLast.low;
+  const safeAtr = Math.max(atr14, Math.pow(10, -digits) * 5);
+  const isSpike =
+    lastClosedRange > safeAtr * 2.8 ||
+    prevClosedRange > safeAtr * 3.0 ||
+    liveRange > safeAtr * 2.8;
 
   let trend = "SIDEWAYS";
   if (price > ema9 && ema9 > ema21 && ema21 > ema50) trend = "STRONG_UPTREND";
@@ -441,19 +471,19 @@ export function analyzeTimeframeCandles(tfLabel, candles, digits = 2) {
   else if (price < ema9 && ema9 < ema21 && ema21 < ema50) trend = "STRONG_DOWNTREND";
   else if (price < ema21 && ema9 < ema21) trend = "DOWNTREND";
 
-  // Deteksi swing high/low fraktal (window 2) untuk clustering S&R cepat
+  // Deteksi swing high/low fraktal (window 2) pada candle tertutup untuk clustering S&R
   const w = 2;
   const pivots = [];
-  for (let i = w; i < candles.length - w; i++) {
+  for (let i = w; i < closed.length - w; i++) {
     let isHigh = true;
     let isLow = true;
     for (let j = i - w; j <= i + w; j++) {
       if (j === i) continue;
-      if (candles[j].high >= candles[i].high) isHigh = false;
-      if (candles[j].low <= candles[i].low) isLow = false;
+      if (closed[j].high >= closed[i].high) isHigh = false;
+      if (closed[j].low <= closed[i].low) isLow = false;
     }
-    if (isHigh) pivots.push(candles[i].high);
-    if (isLow) pivots.push(candles[i].low);
+    if (isHigh) pivots.push(closed[i].high);
+    if (isLow) pivots.push(closed[i].low);
   }
   const minTol = Math.pow(10, -digits) * 5;
   const tolerance = Math.max(atr14 * 0.5, minTol);
@@ -467,15 +497,15 @@ export function analyzeTimeframeCandles(tfLabel, candles, digits = 2) {
     .sort((a, b) => a.mid - price - (b.mid - price))
     .slice(0, 3);
 
-  // Deteksi zona Fresh/Tested Supply & Demand (base + impuls >= 1.25 ATR)
+  // Deteksi zona Fresh/Tested Supply & Demand (base + impuls >= 1.25 ATR) pada candle tertutup
   const demandZones = [];
   const supplyZones = [];
-  for (let i = 1; i < candles.length - 2; i++) {
+  for (let i = 1; i < closed.length - 2; i++) {
     const a = atrSeries[i];
     if (a <= 0) continue;
-    const base = candles[i];
-    const next1 = candles[i + 1];
-    const next2 = candles[i + 2];
+    const base = closed[i];
+    const next1 = closed[i + 1];
+    const next2 = closed[i + 2];
     const body = Math.abs(base.close - base.open);
     if (body > a * 0.85) continue;
 
@@ -483,7 +513,7 @@ export function analyzeTimeframeCandles(tfLabel, candles, digits = 2) {
     if (bullMove >= a * 1.25 && next1.close > base.high) {
       const zLow = roundPrice(base.low, digits);
       const zHigh = roundPrice(Math.max(base.open, base.close), digits);
-      const future = candles.slice(i + 2);
+      const future = closed.slice(i + 2);
       if (!future.some((fc) => fc.close < zLow) && zLow <= price) {
         const tested = future.some((fc) => fc.low <= zHigh);
         demandZones.push({
@@ -499,7 +529,7 @@ export function analyzeTimeframeCandles(tfLabel, candles, digits = 2) {
     if (bearMove >= a * 1.25 && next1.close < base.low) {
       const zHigh = roundPrice(base.high, digits);
       const zLow = roundPrice(Math.min(base.open, base.close), digits);
-      const future = candles.slice(i + 2);
+      const future = closed.slice(i + 2);
       if (!future.some((fc) => fc.close > zHigh) && zHigh >= price) {
         const tested = future.some((fc) => fc.high >= zLow);
         supplyZones.push({
@@ -525,7 +555,7 @@ export function analyzeTimeframeCandles(tfLabel, candles, digits = 2) {
 
   return {
     timeframe: tfLabel,
-    last_candle_time: last.time,
+    last_candle_time: lastClosed.time,
     current_price: price,
     ema_9: ema9,
     ema_21: ema21,
@@ -533,11 +563,16 @@ export function analyzeTimeframeCandles(tfLabel, candles, digits = 2) {
     trend,
     rsi_14: rsi14,
     atr_14: atr14,
+    bb_upper: bbUpper,
+    bb_mid: roundPrice(bbMid, digits),
+    bb_lower: bbLower,
+    volume_ratio: volumeRatio,
+    is_spike: isSpike,
     support_zones: supports,
     resistance_zones: resistances,
     demand_zones: demandZones.slice(0, 2),
     supply_zones: supplyZones.slice(0, 2),
-    recent_5_candles: candles.slice(-5).map((c) => ({
+    recent_5_candles: closed.slice(-5).map((c) => ({
       o: roundPrice(c.open, digits),
       h: roundPrice(c.high, digits),
       l: roundPrice(c.low, digits),
@@ -668,6 +703,33 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
 
   const rsi1 = Number(m1.rsi_14 || 50);
   const rsi5 = Number(m5.rsi_14 || 50);
+  const volRatio = Number(m1.volume_ratio || 1.0);
+  const bbLower = Number(m1.bb_lower || 0);
+  const bbUpper = Number(m1.bb_upper || 0);
+
+  const supportAreas = [
+    ...(m1.support_zones || []).map((z) => formatZoneRange(z, digits)),
+    ...(m5.support_zones || []).map((z) => formatZoneRange(z, digits)),
+  ].slice(0, 2);
+  const resistanceAreas = [
+    ...(m1.resistance_zones || []).map((z) => formatZoneRange(z, digits)),
+    ...(m5.resistance_zones || []).map((z) => formatZoneRange(z, digits)),
+  ].slice(0, 2);
+
+  // Filter Anti-Spike: blokir entry saat terjadi lonjakan candle ekstrem (> 2.8x ATR M1)
+  if (m1.is_spike) {
+    return {
+      signal: "WAIT",
+      confidence_score: 45,
+      expiry_minutes: 5,
+      entry_zone: "-",
+      support_areas: supportAreas,
+      resistance_areas: resistanceAreas,
+      entry_reason:
+        "Filter Anti-Spike aktif: terjadi lonjakan candle ekstrem (> 2.8x ATR M1) sehingga rawan whipsaw; tunggu pasar tenang.",
+      risk_warning: "Hindari entry saat volatilitas spike mendadak.",
+    };
+  }
 
   let buyScore = 36;
   let sellScore = 36;
@@ -697,14 +759,26 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
     sellScore -= 8;
   }
 
-  // 2. Area Support / Demand untuk BUY
+  // 2. Area Support / Demand + Bollinger Bands bawah + Volume untuk BUY (candle M1 tertutup)
   if (nearSupport && !isStrongBear(m5.trend)) {
     buyScore += 16;
     buyReasons.push("harga menyentuh/mendekati Area Support");
     if (bullRejection || bullClose) {
       buyScore += bullRejection ? 12 : 6;
-      buyReasons.push(bullRejection ? "muncul penolakan candle M1 bullish" : "candle M1 ditutup naik");
+      buyReasons.push(
+        bullRejection
+          ? "candle M1 tertutup membentuk penolakan bullish"
+          : "candle M1 tertutup naik"
+      );
     }
+  }
+  if (bbLower > 0 && last.l <= bbLower && bullClose && !isStrongBear(m5.trend)) {
+    buyScore += 10;
+    buyReasons.push("pantulan pita bawah Bollinger Bands (20,2)");
+  }
+  if (volRatio >= 1.25 && (bullRejection || bullClose) && (nearSupport || (bbLower > 0 && last.l <= bbLower))) {
+    buyScore += 6;
+    buyReasons.push(`didukung volume penolakan (${volRatio.toFixed(1)}x)`);
   }
   if (rsi1 <= 35 && bullClose && !isStrongBear(m5.trend)) {
     buyScore += 8;
@@ -724,14 +798,26 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
     buyReasons.push("momentum pullback EMA M1 searah tren naik");
   }
 
-  // 3. Area Resistance / Supply untuk SELL
+  // 3. Area Resistance / Supply + Bollinger Bands atas + Volume untuk SELL (candle M1 tertutup)
   if (nearResistance && !isStrongBull(m5.trend)) {
     sellScore += 16;
     sellReasons.push("harga menyentuh/mendekati Area Resistance");
     if (bearRejection || bearClose) {
       sellScore += bearRejection ? 12 : 6;
-      sellReasons.push(bearRejection ? "muncul penolakan candle M1 bearish" : "candle M1 ditutup turun");
+      sellReasons.push(
+        bearRejection
+          ? "candle M1 tertutup membentuk penolakan bearish"
+          : "candle M1 tertutup turun"
+      );
     }
+  }
+  if (bbUpper > 0 && last.h >= bbUpper && bearClose && !isStrongBull(m5.trend)) {
+    sellScore += 10;
+    sellReasons.push("penolakan pita atas Bollinger Bands (20,2)");
+  }
+  if (volRatio >= 1.25 && (bearRejection || bearClose) && (nearResistance || (bbUpper > 0 && last.h >= bbUpper))) {
+    sellScore += 6;
+    sellReasons.push(`didukung volume penolakan (${volRatio.toFixed(1)}x)`);
   }
   if (rsi1 >= 65 && bearClose && !isStrongBull(m5.trend)) {
     sellScore += 8;
@@ -767,17 +853,8 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
     sellScore -= 8;
   }
 
-  buyScore = Math.max(35, Math.min(90, Math.round(buyScore)));
-  sellScore = Math.max(35, Math.min(90, Math.round(sellScore)));
-
-  const supportAreas = [
-    ...(m1.support_zones || []).map((z) => formatZoneRange(z, digits)),
-    ...(m5.support_zones || []).map((z) => formatZoneRange(z, digits)),
-  ].slice(0, 2);
-  const resistanceAreas = [
-    ...(m1.resistance_zones || []).map((z) => formatZoneRange(z, digits)),
-    ...(m5.resistance_zones || []).map((z) => formatZoneRange(z, digits)),
-  ].slice(0, 2);
+  buyScore = Math.max(35, Math.min(92, Math.round(buyScore)));
+  sellScore = Math.max(35, Math.min(92, Math.round(sellScore)));
 
   if (buyScore >= STOCKITY_MIN_SAFE_SCORE && buyScore >= sellScore + 6) {
     const zoneStr = nearestSup ? formatZoneRange(nearestSup, digits) : price.toFixed(digits);
@@ -1126,25 +1203,162 @@ export function isStockityDuplicateSignal(state, signalDir, currentPrice, atrM5,
   return false;
 }
 
+export function gradeStockityOutcome(signal, entryPrice, exitPrice) {
+  const sig = String(signal || "").toUpperCase();
+  const diff = Number(exitPrice) - Number(entryPrice);
+  if (Math.abs(diff) < 1e-9) return { result: "DRAW", diff: 0 };
+  if (sig === "BUY" || sig === "NAIK") {
+    return { result: diff > 0 ? "WIN" : "LOSS", diff };
+  }
+  return { result: diff < 0 ? "WIN" : "LOSS", diff };
+}
+
+export function formatStockityOutcomeMessage(pending, exitPrice, outcome, stats) {
+  const digits = pending.digits || 2;
+  const icon = outcome.result === "WIN" ? "✅" : outcome.result === "LOSS" ? "❌" : "⚪";
+  const label =
+    outcome.result === "WIN"
+      ? "WIN (PROFIT)"
+      : outcome.result === "LOSS"
+        ? "LOSS"
+        : "DRAW (SERI)";
+  const sign = outcome.diff > 0 ? "+" : "";
+  const totalDecided = (stats.wins || 0) + (stats.losses || 0);
+  const winRate = totalDecided > 0 ? ((stats.wins / totalDecided) * 100).toFixed(1) : "0.0";
+
+  return (
+    `${icon} <b>HASIL STOCKITY (5 mnt) — ${escapeHtml(pending.pairLabel)}</b>\n` +
+    `━━━━━━━━━━━━━━━━━━\n` +
+    `📌 <b>Sinyal:</b> ${escapeHtml(pending.signal)} (Skor ${pending.score}/100)\n` +
+    `💵 <b>Entry:</b> <code>${Number(pending.entryPrice).toFixed(digits)}</code> → <b>Tutup:</b> <code>${Number(exitPrice).toFixed(digits)}</code> (${sign}${outcome.diff.toFixed(digits)})\n` +
+    `🏆 <b>Hasil:</b> <b>${label}</b>\n` +
+    `📊 <b>Win Rate Total:</b> <code>${winRate}%</code> (${stats.wins}W / ${stats.losses}L${stats.draws ? ` / ${stats.draws}D` : ""} | ${stats.total} sinyal)`
+  );
+}
+
+export function formatStockityStatsMessage(state) {
+  const stats = (state && state.stats) || { total: 0, wins: 0, losses: 0, draws: 0, recent: [] };
+  const decided = (stats.wins || 0) + (stats.losses || 0);
+  const winRate = decided > 0 ? ((stats.wins / decided) * 100).toFixed(1) : "0.0";
+  const pending = state && state.pendingEval;
+  const pendingLine = pending
+    ? `\n⏳ <b>Sedang Berjalan:</b> ${escapeHtml(pending.pairLabel)} ${escapeHtml(pending.signal)} @ <code>${Number(pending.entryPrice).toFixed(pending.digits || 2)}</code> (tutup ${formatWibTime(new Date(pending.expiryTimeMs))})\n`
+    : "";
+
+  const recentList = Array.isArray(stats.recent) ? stats.recent.slice(0, 7) : [];
+  const recentBlock = recentList.length
+    ? "\n<b>Riwayat Terakhir:</b>\n" +
+      recentList
+        .map((r) => {
+          const ic = r.result === "WIN" ? "✅" : r.result === "LOSS" ? "❌" : "⚪";
+          return `${ic} ${escapeHtml(r.timeWib)} | ${escapeHtml(r.pair)} ${escapeHtml(r.signal)} (${r.score}) → <b>${r.result}</b>`;
+        })
+        .join("\n")
+    : "\n<i>Belum ada sinyal selesai dievaluasi.</i>";
+
+  return (
+    "📈 <b>STATISTIK &amp; WIN RATE STOCKITY (PRIVAT)</b>\n" +
+    "━━━━━━━━━━━━━━━━━━\n" +
+    `🏆 <b>Win Rate:</b> <code>${winRate}%</code>\n` +
+    `✅ <b>WIN:</b> ${stats.wins || 0} | ❌ <b>LOSS:</b> ${stats.losses || 0} | ⚪ <b>DRAW:</b> ${stats.draws || 0}\n` +
+    `📊 <b>Total Dievaluasi:</b> ${stats.total || 0} sinyal` +
+    `${pendingLine}${recentBlock}`
+  );
+}
+
+async function resolveExpiryExitPrice(asset, expiryTimeMs) {
+  const raw1 = await fetchCryptoKlines(asset, "1m", 30);
+  const candles = raw1.candles || [];
+  if (!candles.length) {
+    throw new Error("Candle 1m kosong saat evaluasi hasil 5 menit.");
+  }
+  // Cari candle 1m yang waktu tutupnya paling dekat dengan expiryTimeMs
+  let bestCandle = candles[candles.length - 1];
+  let bestDiff = Infinity;
+  for (const c of candles) {
+    const closeMs = new Date(c.time).getTime() + 60 * 1000;
+    const diff = Math.abs(closeMs - expiryTimeMs);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestCandle = c;
+    }
+  }
+  return roundPrice(bestCandle.close, asset.digits || 2);
+}
+
+async function evaluatePendingStockityTrade(env, state, chatId, nowMs) {
+  if (!state || !state.pendingEval) return state;
+  const pending = state.pendingEval;
+  if (nowMs < Number(pending.expiryTimeMs || 0)) {
+    return state;
+  }
+
+  const evalAsset = CRYPTO_PAIR_MAP[pending.assetKey] || CRYPTO_PAIR_MAP.btc;
+  try {
+    const exitPrice = await resolveExpiryExitPrice(evalAsset, pending.expiryTimeMs);
+    const outcome = gradeStockityOutcome(pending.signal, pending.entryPrice, exitPrice);
+    const prevStats = state.stats || { total: 0, wins: 0, losses: 0, draws: 0, recent: [] };
+    const updatedStats = {
+      total: (prevStats.total || 0) + 1,
+      wins: (prevStats.wins || 0) + (outcome.result === "WIN" ? 1 : 0),
+      losses: (prevStats.losses || 0) + (outcome.result === "LOSS" ? 1 : 0),
+      draws: (prevStats.draws || 0) + (outcome.result === "DRAW" ? 1 : 0),
+      recent: [
+        {
+          timeWib: formatWibTime(new Date(pending.expiryTimeMs)),
+          pair: pending.pairLabel,
+          signal: pending.signal,
+          entryPrice: pending.entryPrice,
+          exitPrice,
+          result: outcome.result,
+          score: pending.score,
+        },
+        ...(Array.isArray(prevStats.recent) ? prevStats.recent : []),
+      ].slice(0, 15),
+    };
+
+    const nextState = {
+      ...state,
+      pendingEval: null,
+      stats: updatedStats,
+      updatedAtMs: nowMs,
+    };
+    await saveStockityState(env, nextState);
+    const resultMsg = formatStockityOutcomeMessage(pending, exitPrice, outcome, updatedStats);
+    await sendTelegramMessage(env, chatId, resultMsg);
+    console.log("Stockity eval 5 mnt selesai:", pending.pairLabel, pending.signal, outcome.result);
+    return nextState;
+  } catch (err) {
+    console.warn("Gagal mengevaluasi hasil Stockity 5 mnt:", err && err.message ? err.message : err);
+    return state;
+  }
+}
+
 async function checkStockityAutoWatch(env, scheduledMinute = 0) {
   const stockityAllowed = parseIdSet(env.STOCKITY_CHAT_ID);
   if (stockityAllowed.size === 0) return;
 
-  const state = await loadStockityState(env);
-  // Jika pengguna secara eksplisit mematikan lewat /stockity_off, jangan kirim otomatis
-  if (state && state.active === false) {
-    return;
-  }
-
+  let state = await loadStockityState(env);
   const defaultOwnerId = Array.from(stockityAllowed)[0];
   const chatId =
     state && state.chatId && stockityAllowed.has(String(state.chatId))
       ? String(state.chatId)
       : defaultOwnerId;
+  const nowMs = Date.now();
+
+  // 1. Selalu evaluasi hasil WIN/LOSS 5 menit untuk sinyal sebelumnya (bahkan saat cooldown!)
+  if (state && state.pendingEval && nowMs >= Number(state.pendingEval.expiryTimeMs || 0)) {
+    state = await evaluatePendingStockityTrade(env, state, chatId, nowMs);
+  }
+
+  // Jika pengguna secara eksplisit mematikan lewat /stockity_off, jangan kirim sinyal baru
+  if (state && state.active === false) {
+    return;
+  }
+
   const assetKey = (state && state.assetKey) || "btc";
   const asset = CRYPTO_PAIR_MAP[assetKey] || CRYPTO_PAIR_MAP.btc;
 
-  const nowMs = Date.now();
   const lastSent = Number((state && state.lastSignalSentAtMs) || 0);
   if (nowMs - lastSent < STOCKITY_SIGNAL_COOLDOWN_MS) {
     // Anti-spam: masih dalam masa jeda 15 menit dari sinyal terakhir
@@ -1178,13 +1392,24 @@ async function checkStockityAutoWatch(env, scheduledMinute = 0) {
       { isAutoAlert: true, hasAutoWatch: Boolean(env.STOCKITY_STATE) }
     );
     await sendTelegramMessage(env, chatId, msg);
-    // Tetap AKTIF 24/7 untuk sinyal berikutnya (jeda anti-spam 15 mnt + anti-duplikat zona 30 mnt)
+    // Catat pendingEval agar 5 menit kemudian hasil WIN/LOSS otomatis dikirim & direkam ke Win Rate
+    const entryStartMs = Math.ceil(nowMs / 60000) * 60000;
     await saveStockityWatch(env, chatId, assetKey, {
       lastSignalSentAtMs: nowMs,
       lastSignalPrice: m1.current_price,
       lastGeminiCheckAtMs: nowMs,
       lastAutoScore: Number(analysis.confidence_score || 0),
       lastAutoSignal: normalizedSig,
+      pendingEval: {
+        assetKey,
+        pairLabel: asset.display,
+        digits: asset.digits || 2,
+        signal: normalizedSig,
+        entryPrice: m1.current_price,
+        entryTimeMs: entryStartMs,
+        expiryTimeMs: entryStartMs + 5 * 60 * 1000,
+        score: Number(analysis.confidence_score || 0),
+      },
     });
     console.log("Stockity auto-scan: sinyal A+ SANGAT BAGUS terkirim otomatis ke", chatId);
   } else {
@@ -1232,13 +1457,31 @@ async function handleStockityCommand(chatId, env, asset, assetKey = "btc") {
 
     const isSafe = isStockitySignalSafe(analysis);
     const sigDir = String(analysis.signal || "WAIT").toUpperCase();
-    // Selalu aktifkan pantauan otomatis 24/7 untuk pair ini (dengan anti-spam 15 mnt jika sinyal aman baru dikirim)
+    const normManualSig = sigDir === "SELL" || sigDir === "TURUN" ? "SELL" : "BUY";
+    const entryStartMs = Math.ceil(nowMs / 60000) * 60000;
+    const shouldTrackPending = isSafe && !(prevState && prevState.pendingEval);
+
+    // Selalu aktifkan pantauan otomatis 24/7 untuk pair ini (dengan anti-spam 15 mnt + evaluasi hasil 5 mnt)
     const hasAutoWatch = await saveStockityWatch(env, chatId, assetKey, {
       lastGeminiCheckAtMs: nowMs,
       lastAutoScore: Number(analysis.confidence_score || 0),
       lastAutoSignal: sigDir,
       ...(allowGeminiNow ? { lastGeminiApiAtMs: nowMs } : {}),
       ...(isSafe ? { lastSignalSentAtMs: nowMs, lastSignalPrice: m1.current_price } : {}),
+      ...(shouldTrackPending
+        ? {
+            pendingEval: {
+              assetKey,
+              pairLabel: asset.display,
+              digits: asset.digits || 2,
+              signal: normManualSig,
+              entryPrice: m1.current_price,
+              entryTimeMs: entryStartMs,
+              expiryTimeMs: entryStartMs + 5 * 60 * 1000,
+              score: Number(analysis.confidence_score || 0),
+            },
+          }
+        : {}),
     });
 
     const msg = formatStockityMessage(
@@ -1286,6 +1529,14 @@ async function handleTelegramUpdate(update, env) {
 
   const cmd = normalizeCommand(msg.text);
   if (!cmd) return;
+
+  // Statistik WIN / LOSS & Win Rate khusus Stockity (privat)
+  if (["stockity_stats", "stockitystats", "hasil_stockity", "winrate"].includes(cmd)) {
+    if (!stockityAllowed.has(chatId)) return;
+    const st = await loadStockityState(env);
+    await sendTelegramMessage(env, chatId, formatStockityStatsMessage(st));
+    return;
+  }
 
   // Kontrol khusus Auto-Sinyal Stockity (privat, tidak mengganggu MT5)
   if (cmd === "stockity_off" || cmd === "stockityoff") {
@@ -1413,11 +1664,18 @@ async function handleTelegramUpdate(update, env) {
           stockityState && stockityState.lastSignalSentAtMs
             ? formatWibTime(new Date(stockityState.lastSignalSentAtMs))
             : "Belum ada sinyal aman";
+        const stStats = (stockityState && stockityState.stats) || { total: 0, wins: 0, losses: 0 };
+        const stDecided = (stStats.wins || 0) + (stStats.losses || 0);
+        const stWrStr =
+          stDecided > 0
+            ? `${((stStats.wins / stDecided) * 100).toFixed(1)}% (${stStats.wins}W/${stStats.losses}L)`
+            : "Belum ada hasil";
         stockityStatusBlock =
           `\n⚡ <b>Auto-Stockity (Privat):</b> ${stOn ? "🟢 ON 24/7" : "⏸️ OFF"} (${escapeHtml(stPair)})\n` +
-          `🔍 <b>Scan Terakhir:</b> <code>${escapeHtml(lastCheckStr)}</code> | <b>Sinyal Terakhir:</b> <code>${escapeHtml(lastSigStr)}</code>\n`;
+          `🔍 <b>Scan Terakhir:</b> <code>${escapeHtml(lastCheckStr)}</code> | <b>Sinyal Terakhir:</b> <code>${escapeHtml(lastSigStr)}</code>\n` +
+          `🏆 <b>Win Rate Stockity:</b> <code>${escapeHtml(stWrStr)}</code>\n`;
         stockityHelp =
-          "\n• <code>/stockity</code> (atau <code>/btc</code>, <code>/eth</code>, <code>/sol</code>, <code>/xrp</code>, <code>/ltc</code>) — Cek &amp; aktifkan Auto-Sinyal Support/Resistance 24/7 (khusus Anda)\n• <code>/stockity_on</code> / <code>/stockity_off</code> — Nyalakan / jeda Auto-Sinyal Stockity tanpa mengganggu MT5";
+          "\n• <code>/stockity</code> (atau <code>/btc</code>, <code>/eth</code>, <code>/sol</code>, <code>/xrp</code>, <code>/ltc</code>) — Cek &amp; aktifkan Auto-Sinyal 24/7 (khusus Anda)\n• <code>/stockity_stats</code> — Lihat riwayat WIN/LOSS &amp; Win Rate Stockity\n• <code>/stockity_on</code> / <code>/stockity_off</code> — Nyalakan / jeda Auto-Sinyal Stockity tanpa mengganggu MT5";
       }
 
       await sendTelegramMessage(
