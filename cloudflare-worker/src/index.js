@@ -588,9 +588,252 @@ async function callGeminiStockity(env, summaryObj) {
     }
     const errText = await resp.text();
     lastErr = `Gemini HTTP ${resp.status}: ${errText.slice(0, 150)}`;
-    if (resp.status !== 503 && resp.status !== 429) break;
+    // Jangan ulangi jika kuota habis (429) agar langsung fallback cepat ke mesin algoritmik
+    if (resp.status !== 503) break;
   }
   throw new Error(lastErr || "Gagal menghubungi Gemini API.");
+}
+
+export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP.btc) {
+  const digits = asset.digits || 2;
+  const price = Number(m1.current_price || 0);
+  const atr1 = Math.max(Number(m1.atr_14 || 0), Math.pow(10, -digits) * 5);
+  const atr5 = Math.max(Number(m5.atr_14 || 0), atr1 * 1.5);
+  const nearTol = Math.max(atr1 * 1.15, price * 0.0005);
+  const tightWallTol = Math.max(atr1 * 0.55, price * 0.00025);
+
+  const isBullTrend = (t) => t === "UPTREND" || t === "STRONG_UPTREND";
+  const isBearTrend = (t) => t === "DOWNTREND" || t === "STRONG_DOWNTREND";
+  const isStrongBull = (t) => t === "STRONG_UPTREND";
+  const isStrongBear = (t) => t === "STRONG_DOWNTREND";
+
+  const supZones = [
+    ...(m1.support_zones || []),
+    ...(m1.demand_zones || []),
+    ...(m5.support_zones || []),
+    ...(m5.demand_zones || []),
+  ];
+  const resZones = [
+    ...(m1.resistance_zones || []),
+    ...(m1.supply_zones || []),
+    ...(m5.resistance_zones || []),
+    ...(m5.supply_zones || []),
+  ];
+
+  const distToZone = (z) => {
+    if (price >= z.zone_low && price <= z.zone_high) return 0;
+    return Math.min(Math.abs(price - z.zone_low), Math.abs(price - z.zone_high));
+  };
+
+  let minSupDist = Infinity;
+  let nearestSup = null;
+  for (const z of supZones) {
+    const d = distToZone(z);
+    if (d < minSupDist) {
+      minSupDist = d;
+      nearestSup = z;
+    }
+  }
+
+  let minResDist = Infinity;
+  let nearestRes = null;
+  for (const z of resZones) {
+    const d = distToZone(z);
+    if (d < minResDist) {
+      minResDist = d;
+      nearestRes = z;
+    }
+  }
+
+  const nearSupport = minSupDist <= nearTol;
+  const nearResistance = minResDist <= nearTol;
+  const trappedBetweenWalls = minSupDist <= tightWallTol && minResDist <= tightWallTol;
+
+  const candles = m1.recent_5_candles || [];
+  const last = candles[candles.length - 1] || { o: price, h: price, l: price, c: price };
+  const prev = candles[candles.length - 2] || last;
+  const range = Math.max(last.h - last.l, Math.pow(10, -digits));
+  const body = Math.abs(last.c - last.o);
+  const lowerWick = Math.min(last.o, last.c) - last.l;
+  const upperWick = last.h - Math.max(last.o, last.c);
+
+  const bullClose = last.c > last.o;
+  const bearClose = last.c < last.o;
+  const bullRejection =
+    (lowerWick >= range * 0.4 && last.c >= last.l + range * 0.55) ||
+    (bullClose && prev.c < prev.o && last.c >= prev.o && body >= atr1 * 0.35);
+  const bearRejection =
+    (upperWick >= range * 0.4 && last.c <= last.h - range * 0.55) ||
+    (bearClose && prev.c > prev.o && last.c <= prev.o && body >= atr1 * 0.35);
+
+  const rsi1 = Number(m1.rsi_14 || 50);
+  const rsi5 = Number(m5.rsi_14 || 50);
+
+  let buyScore = 36;
+  let sellScore = 36;
+  const buyReasons = [];
+  const sellReasons = [];
+
+  // 1. Keselarasan Tren M15 & M5
+  if (isBullTrend(m15.trend) && isBullTrend(m5.trend)) {
+    buyScore += isStrongBull(m15.trend) || isStrongBull(m5.trend) ? 24 : 18;
+    sellScore -= 12;
+    buyReasons.push("tren M15 & M5 searah naik");
+  } else if (isBearTrend(m15.trend) && isBearTrend(m5.trend)) {
+    sellScore += isStrongBear(m15.trend) || isStrongBear(m5.trend) ? 24 : 18;
+    buyScore -= 12;
+    sellReasons.push("tren M15 & M5 searah turun");
+  } else if (isBullTrend(m5.trend) && m15.trend === "SIDEWAYS") {
+    buyScore += 10;
+    buyReasons.push("tren M5 cenderung naik");
+  } else if (isBearTrend(m5.trend) && m15.trend === "SIDEWAYS") {
+    sellScore += 10;
+    sellReasons.push("tren M5 cenderung turun");
+  } else if (
+    (isBullTrend(m15.trend) && isBearTrend(m5.trend)) ||
+    (isBearTrend(m15.trend) && isBullTrend(m5.trend))
+  ) {
+    buyScore -= 8;
+    sellScore -= 8;
+  }
+
+  // 2. Area Support / Demand untuk BUY
+  if (nearSupport && !isStrongBear(m5.trend)) {
+    buyScore += 16;
+    buyReasons.push("harga menyentuh/mendekati Area Support");
+    if (bullRejection || bullClose) {
+      buyScore += bullRejection ? 12 : 6;
+      buyReasons.push(bullRejection ? "muncul penolakan candle M1 bullish" : "candle M1 ditutup naik");
+    }
+  }
+  if (rsi1 <= 35 && bullClose && !isStrongBear(m5.trend)) {
+    buyScore += 8;
+    buyReasons.push(`RSI M1 oversold (${rsi1.toFixed(0)}) mulai memantul`);
+  }
+  // Pullback EMA 9/21 searah tren naik
+  if (
+    isBullTrend(m15.trend) &&
+    isBullTrend(m5.trend) &&
+    price >= m1.ema_21 - atr1 * 0.5 &&
+    bullClose &&
+    rsi1 >= 46 &&
+    rsi1 <= 72 &&
+    rsi5 <= 74
+  ) {
+    buyScore += 14;
+    buyReasons.push("momentum pullback EMA M1 searah tren naik");
+  }
+
+  // 3. Area Resistance / Supply untuk SELL
+  if (nearResistance && !isStrongBull(m5.trend)) {
+    sellScore += 16;
+    sellReasons.push("harga menyentuh/mendekati Area Resistance");
+    if (bearRejection || bearClose) {
+      sellScore += bearRejection ? 12 : 6;
+      sellReasons.push(bearRejection ? "muncul penolakan candle M1 bearish" : "candle M1 ditutup turun");
+    }
+  }
+  if (rsi1 >= 65 && bearClose && !isStrongBull(m5.trend)) {
+    sellScore += 8;
+    sellReasons.push(`RSI M1 overbought (${rsi1.toFixed(0)}) mulai berbalik turun`);
+  }
+  // Pullback EMA 9/21 searah tren turun
+  if (
+    isBearTrend(m15.trend) &&
+    isBearTrend(m5.trend) &&
+    price <= m1.ema_21 + atr1 * 0.5 &&
+    bearClose &&
+    rsi1 >= 28 &&
+    rsi1 <= 54 &&
+    rsi5 >= 26
+  ) {
+    sellScore += 14;
+    sellReasons.push("momentum pullback EMA M1 searah tren turun");
+  }
+
+  // 4. Penalti kondisi terjepit / sideways mati / volatilitas terlalu kecil
+  const isDeadSideways =
+    m15.trend === "SIDEWAYS" && m5.trend === "SIDEWAYS" && !bullRejection && !bearRejection;
+  if (trappedBetweenWalls) {
+    buyScore -= 16;
+    sellScore -= 16;
+  }
+  if (isDeadSideways) {
+    buyScore -= 12;
+    sellScore -= 12;
+  }
+  if (atr1 <= atr5 * 0.12 && body < atr1 * 0.25) {
+    buyScore -= 8;
+    sellScore -= 8;
+  }
+
+  buyScore = Math.max(35, Math.min(90, Math.round(buyScore)));
+  sellScore = Math.max(35, Math.min(90, Math.round(sellScore)));
+
+  const supportAreas = [
+    ...(m1.support_zones || []).map((z) => formatZoneRange(z, digits)),
+    ...(m5.support_zones || []).map((z) => formatZoneRange(z, digits)),
+  ].slice(0, 2);
+  const resistanceAreas = [
+    ...(m1.resistance_zones || []).map((z) => formatZoneRange(z, digits)),
+    ...(m5.resistance_zones || []).map((z) => formatZoneRange(z, digits)),
+  ].slice(0, 2);
+
+  if (buyScore >= STOCKITY_MIN_SAFE_SCORE && buyScore >= sellScore + 6) {
+    const zoneStr = nearestSup ? formatZoneRange(nearestSup, digits) : price.toFixed(digits);
+    return {
+      signal: "BUY",
+      confidence_score: buyScore,
+      expiry_minutes: 5,
+      entry_zone: zoneStr,
+      support_areas: supportAreas,
+      resistance_areas: resistanceAreas,
+      entry_reason:
+        "Peluang NAIK valid: " +
+        (buyReasons.length ? buyReasons.slice(0, 3).join(", ") : "struktur bullish mendukung") +
+        ".",
+      risk_warning: "Tetap jaga ukuran modal dan disiplin expiry 5 menit.",
+    };
+  }
+
+  if (sellScore >= STOCKITY_MIN_SAFE_SCORE && sellScore >= buyScore + 6) {
+    const zoneStr = nearestRes ? formatZoneRange(nearestRes, digits) : price.toFixed(digits);
+    return {
+      signal: "SELL",
+      confidence_score: sellScore,
+      expiry_minutes: 5,
+      entry_zone: zoneStr,
+      support_areas: supportAreas,
+      resistance_areas: resistanceAreas,
+      entry_reason:
+        "Peluang TURUN valid: " +
+        (sellReasons.length ? sellReasons.slice(0, 3).join(", ") : "struktur bearish mendukung") +
+        ".",
+      risk_warning: "Tetap jaga ukuran modal dan disiplin expiry 5 menit.",
+    };
+  }
+
+  const weakScore = Math.min(62, Math.max(42, Math.max(buyScore, sellScore)));
+  let waitReason = "Pasar sedang sideways/belum ada pantulan kuat di Area Support maupun Resistance.";
+  if (trappedBetweenWalls) {
+    waitReason = "Harga terjepit sempit di antara Support dan Resistance sehingga rawan false signal.";
+  } else if (
+    (isBullTrend(m15.trend) && isBearTrend(m5.trend)) ||
+    (isBearTrend(m15.trend) && isBullTrend(m5.trend))
+  ) {
+    waitReason = "Arah tren M15 dan M5 sedang bertentangan tanpa konfirmasi pantulan yang jelas.";
+  }
+
+  return {
+    signal: "WAIT",
+    confidence_score: weakScore,
+    expiry_minutes: 5,
+    entry_zone: "-",
+    support_areas: supportAreas,
+    resistance_areas: resistanceAreas,
+    entry_reason: waitReason,
+    risk_warning: "Hindari entry saat sinyal lemah/sideways untuk menjaga modal.",
+  };
 }
 
 const STOCKITY_MIN_SAFE_SCORE = 65;
@@ -783,22 +1026,35 @@ async function fetchStockityMarketData(asset) {
   return { m15, m5, m1, feedSource: raw1.source };
 }
 
-async function runStockityAnalysis(env, asset, preloaded = null) {
+async function runStockityAnalysis(env, asset, preloaded = null, options = {}) {
   const startedAt = Date.now();
-  if (!env.GEMINI_API_KEY) {
-    throw new Error("Secret GEMINI_API_KEY belum dipasang di Cloudflare Worker.");
-  }
-
+  const useGemini = Boolean(options.useGemini) && Boolean(env.GEMINI_API_KEY);
   const { m15, m5, m1, feedSource } = preloaded || (await fetchStockityMarketData(asset));
 
-  const payloadForGemini = {
-    pair: asset.display,
-    platform: "Stockity Crypto (1m chart, expiry 5 menit, Real Market)",
-    current_price: m1.current_price,
-    timeframes: { M15: m15, M5: m5, M1: m1 },
-  };
+  let analysis = null;
+  if (useGemini) {
+    const payloadForGemini = {
+      pair: asset.display,
+      platform: "Stockity Crypto (1m chart, expiry 5 menit, Real Market)",
+      current_price: m1.current_price,
+      timeframes: { M15: m15, M5: m5, M1: m1 },
+    };
+    try {
+      analysis = await callGeminiStockity(env, payloadForGemini);
+    } catch (err) {
+      // Jika kuota Gemini habis (HTTP 429) atau gangguan sementara -> fallback instan ke mesin algoritmik (tanpa error!)
+      console.warn(
+        "Gemini Stockity fallback ke mesin algoritmik:",
+        err && err.message ? err.message : err
+      );
+      analysis = null;
+    }
+  }
 
-  const analysis = await callGeminiStockity(env, payloadForGemini);
+  if (!analysis) {
+    analysis = evaluateStockityAlgorithmic(m15, m5, m1, asset);
+  }
+
   const elapsedSec = (Date.now() - startedAt) / 1000;
   return { analysis, m15, m5, m1, feedSource, elapsedSec };
 }
@@ -846,7 +1102,6 @@ async function pauseStockityWatch(env, chatId) {
 }
 
 async function checkStockityAutoWatch(env, scheduledMinute = 0) {
-  if (!env.GEMINI_API_KEY) return;
   const stockityAllowed = parseIdSet(env.STOCKITY_CHAT_ID);
   if (stockityAllowed.size === 0) return;
 
@@ -871,23 +1126,13 @@ async function checkStockityAutoWatch(env, scheduledMinute = 0) {
     return;
   }
 
-  // Hemat kuota AI jika cron 1 menit (jalan di menit genap + kelipatan 5; jika cron 5 menit semua tick tetap jalan 100%)
-  if (scheduledMinute % 2 !== 0 && scheduledMinute % 5 !== 0) {
-    return;
-  }
-
-  // Tahap 1 (Gratis, 0 kuota AI): cek apakah ada kandidat S&R, tren searah M5/M15, atau RSI ekstrem
+  // Ambil data live M15/M5/M1 lalu evaluasi 100% ALGORITMIK (0 kuota Gemini -> tidak akan pernah kena HTTP 429!)
   const market = await fetchStockityMarketData(asset);
-  if (!hasStockitySetupCandidate(market.m1, market.m5, market.m15)) {
-    console.log("Stockity auto-scan: belum ada kandidat S&R/tren/RSI, skip AI.");
-    return;
-  }
-
-  // Tahap 2: validasi cepat via Gemini
   const { analysis, m15, m5, m1, feedSource, elapsedSec } = await runStockityAnalysis(
     env,
     asset,
-    market
+    market,
+    { useGemini: false }
   );
 
   if (isStockitySignalSafe(analysis, STOCKITY_AUTO_EXCELLENT_SCORE)) {
@@ -938,9 +1183,12 @@ async function handleStockityCommand(chatId, env, asset, assetKey = "btc") {
   );
 
   try {
+    // Coba Gemini bila kuota tersedia; bila 429/limit otomatis fallback instan ke mesin algoritmik
     const { analysis, m15, m5, m1, feedSource, elapsedSec } = await runStockityAnalysis(
       env,
-      asset
+      asset,
+      null,
+      { useGemini: true }
     );
 
     const nowMs = Date.now();
