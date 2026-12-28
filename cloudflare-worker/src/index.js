@@ -837,9 +837,11 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
 }
 
 const STOCKITY_MIN_SAFE_SCORE = 65;
-const STOCKITY_AUTO_EXCELLENT_SCORE = 75; // Kirim otomatis HANYA jika rekomendasi SANGAT BAGUS (skor >= 75)
-const STOCKITY_SIGNAL_COOLDOWN_MS = 5 * 60 * 1000; // 5 menit (sesuai expiry 5 mnt agar tidak dobel sinyal)
-const STOCKITY_KV_HEARTBEAT_MS = 10 * 60 * 1000; // Simpan status heartbeat max tiap 10 menit (hemat kuota tulis KV)
+const STOCKITY_AUTO_EXCELLENT_SCORE = 78; // Kirim otomatis HANYA jika rekomendasi A+ SANGAT BAGUS (skor >= 78)
+const STOCKITY_SIGNAL_COOLDOWN_MS = 15 * 60 * 1000; // Anti-spam: jeda minimal 15 menit antar sinyal otomatis
+const STOCKITY_SAME_ZONE_COOLDOWN_MS = 30 * 60 * 1000; // Blokir sinyal arah & area harga sama selama 30 menit
+const STOCKITY_GEMINI_MANUAL_COOLDOWN_MS = 10 * 60 * 1000; // Jika STOCKITY_USE_GEMINI=true, max 1 panggilan AI tiap 10 mnt
+const STOCKITY_KV_HEARTBEAT_MS = 15 * 60 * 1000; // Simpan status heartbeat max tiap 15 menit (hemat kuota tulis KV)
 const STOCKITY_WATCH_KV_KEY = "stockity_auto_watch";
 
 function formatWibTime(dateObj) {
@@ -1101,6 +1103,29 @@ async function pauseStockityWatch(env, chatId) {
   return await saveStockityState(env, payload);
 }
 
+export function isStockityDuplicateSignal(state, signalDir, currentPrice, atrM5, nowMs) {
+  if (!state || !state.lastSignalSentAtMs) return false;
+  const elapsed = nowMs - Number(state.lastSignalSentAtMs || 0);
+  // 1. Cooldown keras minimal 15 menit antar sinyal otomatis apa pun
+  if (elapsed < STOCKITY_SIGNAL_COOLDOWN_MS) {
+    return true;
+  }
+  // 2. Jika arah sama (BUY->BUY atau SELL->SELL) di area harga yang hampir sama dalam 30 menit -> cegah spam
+  const prevDir = String(state.lastAutoSignal || "").toUpperCase();
+  const prevPrice = Number(state.lastSignalPrice || 0);
+  if (
+    elapsed < STOCKITY_SAME_ZONE_COOLDOWN_MS &&
+    prevDir === String(signalDir || "").toUpperCase() &&
+    prevPrice > 0
+  ) {
+    const minMove = Math.max(Number(atrM5 || 0) * 1.5, currentPrice * 0.0015);
+    if (Math.abs(currentPrice - prevPrice) < minMove) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function checkStockityAutoWatch(env, scheduledMinute = 0) {
   const stockityAllowed = parseIdSet(env.STOCKITY_CHAT_ID);
   if (stockityAllowed.size === 0) return;
@@ -1122,11 +1147,11 @@ async function checkStockityAutoWatch(env, scheduledMinute = 0) {
   const nowMs = Date.now();
   const lastSent = Number((state && state.lastSignalSentAtMs) || 0);
   if (nowMs - lastSent < STOCKITY_SIGNAL_COOLDOWN_MS) {
-    // Masih dalam masa expiry 5 menit dari sinyal terakhir -> cegah spam dobel
+    // Anti-spam: masih dalam masa jeda 15 menit dari sinyal terakhir
     return;
   }
 
-  // Ambil data live M15/M5/M1 lalu evaluasi 100% ALGORITMIK (0 kuota Gemini -> tidak akan pernah kena HTTP 429!)
+  // Ambil data live M15/M5/M1 lalu evaluasi 100% ALGORITMIK (0 token Gemini -> hemat kuota 100%!)
   const market = await fetchStockityMarketData(asset);
   const { analysis, m15, m5, m1, feedSource, elapsedSec } = await runStockityAnalysis(
     env,
@@ -1135,7 +1160,13 @@ async function checkStockityAutoWatch(env, scheduledMinute = 0) {
     { useGemini: false }
   );
 
-  if (isStockitySignalSafe(analysis, STOCKITY_AUTO_EXCELLENT_SCORE)) {
+  const normalizedSig =
+    String(analysis.signal || "WAIT").toUpperCase() === "SELL" ? "SELL" : "BUY";
+
+  if (
+    isStockitySignalSafe(analysis, STOCKITY_AUTO_EXCELLENT_SCORE) &&
+    !isStockityDuplicateSignal(state, normalizedSig, m1.current_price, m5.atr_14, nowMs)
+  ) {
     const msg = formatStockityMessage(
       analysis,
       m15,
@@ -1147,16 +1178,17 @@ async function checkStockityAutoWatch(env, scheduledMinute = 0) {
       { isAutoAlert: true, hasAutoWatch: Boolean(env.STOCKITY_STATE) }
     );
     await sendTelegramMessage(env, chatId, msg);
-    // Tetap AKTIF 24/7 untuk sinyal berikutnya (cooldown 5 mnt anti-spam)
+    // Tetap AKTIF 24/7 untuk sinyal berikutnya (jeda anti-spam 15 mnt + anti-duplikat zona 30 mnt)
     await saveStockityWatch(env, chatId, assetKey, {
       lastSignalSentAtMs: nowMs,
+      lastSignalPrice: m1.current_price,
       lastGeminiCheckAtMs: nowMs,
       lastAutoScore: Number(analysis.confidence_score || 0),
-      lastAutoSignal: String(analysis.signal || "BUY"),
+      lastAutoSignal: normalizedSig,
     });
-    console.log("Stockity auto-scan: sinyal SANGAT BAGUS terkirim otomatis ke", chatId);
+    console.log("Stockity auto-scan: sinyal A+ SANGAT BAGUS terkirim otomatis ke", chatId);
   } else {
-    // Hemat kuota tulis KV (free tier 1.000/hari): update heartbeat max tiap 10 menit
+    // Hemat kuota tulis KV (free tier 1.000/hari): update heartbeat max tiap 15 menit
     const lastHeartbeat = Number((state && state.lastGeminiCheckAtMs) || 0);
     if (nowMs - lastHeartbeat >= STOCKITY_KV_HEARTBEAT_MS) {
       await saveStockityWatch(env, chatId, assetKey, {
@@ -1166,7 +1198,7 @@ async function checkStockityAutoWatch(env, scheduledMinute = 0) {
       });
     }
     console.log(
-      "Stockity auto-scan: kandidat ada tapi belum aman (skor=" +
+      "Stockity auto-scan: belum lolos syarat A+/anti-spam (skor=" +
         analysis.confidence_score +
         "), lanjut pantau diam-diam."
     );
@@ -1183,22 +1215,30 @@ async function handleStockityCommand(chatId, env, asset, assetKey = "btc") {
   );
 
   try {
-    // Coba Gemini bila kuota tersedia; bila 429/limit otomatis fallback instan ke mesin algoritmik
+    const nowMs = Date.now();
+    const prevState = await loadStockityState(env);
+    // Default 0 token Gemini (100% algoritmik super cepat).
+    // Jika STOCKITY_USE_GEMINI="true" diaktifkan, tetap dibatasi max 1 panggilan per 10 menit + fallback otomatis jika 429.
+    const wantGemini = String(env.STOCKITY_USE_GEMINI || "false").toLowerCase() === "true";
+    const lastAiMs = Number((prevState && prevState.lastGeminiApiAtMs) || 0);
+    const allowGeminiNow = wantGemini && nowMs - lastAiMs >= STOCKITY_GEMINI_MANUAL_COOLDOWN_MS;
+
     const { analysis, m15, m5, m1, feedSource, elapsedSec } = await runStockityAnalysis(
       env,
       asset,
       null,
-      { useGemini: true }
+      { useGemini: allowGeminiNow }
     );
 
-    const nowMs = Date.now();
     const isSafe = isStockitySignalSafe(analysis);
-    // Selalu aktifkan pantauan otomatis 24/7 untuk pair ini (anti-spam 5 mnt jika baru saja kirim sinyal aman)
+    const sigDir = String(analysis.signal || "WAIT").toUpperCase();
+    // Selalu aktifkan pantauan otomatis 24/7 untuk pair ini (dengan anti-spam 15 mnt jika sinyal aman baru dikirim)
     const hasAutoWatch = await saveStockityWatch(env, chatId, assetKey, {
       lastGeminiCheckAtMs: nowMs,
       lastAutoScore: Number(analysis.confidence_score || 0),
-      lastAutoSignal: String(analysis.signal || "WAIT"),
-      ...(isSafe ? { lastSignalSentAtMs: nowMs } : {}),
+      lastAutoSignal: sigDir,
+      ...(allowGeminiNow ? { lastGeminiApiAtMs: nowMs } : {}),
+      ...(isSafe ? { lastSignalSentAtMs: nowMs, lastSignalPrice: m1.current_price } : {}),
     });
 
     const msg = formatStockityMessage(
@@ -1382,7 +1422,7 @@ async function handleTelegramUpdate(update, env) {
           "━━━━━━━━━━━━━━━━━━\n" +
           `⚡ <b>Status MT5:</b> ${badge}\n` +
           "🥇 <b>Pair MT5:</b> <code>XAU/USD, BTC/USD</code> (H4/H1 Tren → M5 S&amp;R + S&amp;D)\n" +
-          "📡 <b>Mode Kirim Otomatis:</b> Hanya saat ada rekomendasi <b>SANGAT BAGUS (skor ≥ 75)</b>\n" +
+          "📡 <b>Mode Kirim Otomatis:</b> Hanya saat ada rekomendasi <b>SANGAT BAGUS (skor ≥ 78, anti-spam 15 mnt)</b>\n" +
           `📊 <b>Run MT5 Terakhir:</b> <code>${escapeHtml(runInfo)}</code>` +
           `${stockityStatusBlock}\n` +
           "<b>Perintah Instan (&lt; 1 detik):</b>\n" +
