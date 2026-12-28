@@ -629,7 +629,130 @@ async function callGeminiStockity(env, summaryObj) {
   throw new Error(lastErr || "Gagal menghubungi Gemini API.");
 }
 
-export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP.btc) {
+const USD_NEWS_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json";
+const USD_NEWS_WINDOW_MIN = 30; // Tahan sinyal Stockity ±30 menit di sekitar berita merah USD
+
+export function evaluateNewsEventsList(rawItems, nowMs = Date.now(), windowMinutes = USD_NEWS_WINDOW_MIN) {
+  if (!Array.isArray(rawItems)) {
+    return { safe: true, summary: "Aman (tidak ada rilis merah USD ±30 mnt)", blockingEvent: null, upcomingEvent: null };
+  }
+  const windowMs = windowMinutes * 60 * 1000;
+  let blocking = null;
+  let nearestUpcoming = null;
+  let minFutureDiff = Infinity;
+
+  for (const item of rawItems) {
+    if (!item || typeof item !== "object") continue;
+    const country = String(item.country || "").trim().toUpperCase();
+    const impact = String(item.impact || "").trim().toLowerCase();
+    if (country !== "USD" || impact !== "high") continue;
+    const title = String(item.title || "").trim();
+    const ts = Date.parse(String(item.date || ""));
+    if (!title || !Number.isFinite(ts)) continue;
+
+    const diffMs = ts - nowMs;
+    if (Math.abs(diffMs) <= windowMs) {
+      blocking = {
+        title,
+        timeMs: ts,
+        timeWib: formatWibTime(new Date(ts)),
+        diffMin: Math.round(diffMs / 60000),
+      };
+      break;
+    }
+    if (diffMs > windowMs && diffMs <= 6 * 60 * 60 * 1000 && diffMs < minFutureDiff) {
+      minFutureDiff = diffMs;
+      nearestUpcoming = {
+        title,
+        timeMs: ts,
+        timeWib: formatWibTime(new Date(ts)),
+        diffMin: Math.round(diffMs / 60000),
+      };
+    }
+  }
+
+  if (blocking) {
+    const timing =
+      blocking.diffMin >= 0
+        ? `dalam ${blocking.diffMin} menit (${blocking.timeWib})`
+        : `${Math.abs(blocking.diffMin)} menit lalu (${blocking.timeWib})`;
+    return {
+      safe: false,
+      summary: `⚠️ ADA BERITA MERAH USD: ${blocking.title} ${timing} — rawan lonjakan ekstrem!`,
+      blockingEvent: blocking,
+      upcomingEvent: null,
+    };
+  }
+
+  if (nearestUpcoming) {
+    return {
+      safe: true,
+      summary: `Aman saat ini (berita merah USD berikutnya: ${nearestUpcoming.title} jam ${nearestUpcoming.timeWib})`,
+      blockingEvent: null,
+      upcomingEvent: nearestUpcoming,
+    };
+  }
+
+  return {
+    safe: true,
+    summary: "Aman (tidak ada berita merah USD dalam ±30 menit)",
+    blockingEvent: null,
+    upcomingEvent: null,
+  };
+}
+
+async function checkUsdHighImpactNews(nowMs = Date.now()) {
+  try {
+    const cacheKey = new Request(USD_NEWS_FEED_URL, { method: "GET" });
+    let resp = null;
+    if (typeof caches !== "undefined" && caches.default) {
+      resp = await caches.default.match(cacheKey);
+    }
+    if (!resp) {
+      const liveResp = await fetch(USD_NEWS_FEED_URL, {
+        headers: { "User-Agent": "xauusd-stockity-worker/1.0" },
+      });
+      if (!liveResp.ok) {
+        return { safe: true, summary: "Kalender berita sedang tidak terjangkau (filter berita dilewati)", blockingEvent: null, upcomingEvent: null };
+      }
+      const bodyText = await liveResp.text();
+      if (typeof caches !== "undefined" && caches.default) {
+        const cachedResp = new Response(bodyText, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "public, max-age=7200",
+          },
+        });
+        await caches.default.put(cacheKey, cachedResp);
+      }
+      const parsed = JSON.parse(bodyText);
+      return evaluateNewsEventsList(parsed, nowMs);
+    }
+    const parsed = await resp.json();
+    return evaluateNewsEventsList(parsed, nowMs);
+  } catch (err) {
+    console.warn("Gagal memeriksa kalender berita USD:", err && err.message ? err.message : err);
+    return { safe: true, summary: "Kalender berita tidak tersedia sementara", blockingEvent: null, upcomingEvent: null };
+  }
+}
+
+function trendLabelId(trend) {
+  switch (trend) {
+    case "STRONG_UPTREND":
+      return "NAIK KUAT";
+    case "UPTREND":
+      return "NAIK";
+    case "STRONG_DOWNTREND":
+      return "TURUN KUAT";
+    case "DOWNTREND":
+      return "TURUN";
+    default:
+      return "DATAR (SIDEWAYS)";
+  }
+}
+
+export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP.btc, newsInfo = null) {
   const digits = asset.digits || 2;
   const price = Number(m1.current_price || 0);
   const atr1 = Math.max(Number(m1.atr_14 || 0), Math.pow(10, -digits) * 5);
@@ -716,6 +839,61 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
     ...(m5.resistance_zones || []).map((z) => formatZoneRange(z, digits)),
   ].slice(0, 2);
 
+  const newsStatus = newsInfo || {
+    safe: true,
+    summary: "Aman (tidak ada berita merah USD dalam ±30 menit)",
+  };
+
+  // Susun detail kondisi pasar yang transparan agar alasan selalu sangat jelas dibaca
+  const supDistTxt =
+    nearestSup && Number.isFinite(minSupDist)
+      ? `${nearestSup.zone_low.toFixed(digits)}–${nearestSup.zone_high.toFixed(digits)} (jarak ${minSupDist.toFixed(digits)})`
+      : "belum terbentuk dekat harga";
+  const resDistTxt =
+    nearestRes && Number.isFinite(minResDist)
+      ? `${nearestRes.zone_low.toFixed(digits)}–${nearestRes.zone_high.toFixed(digits)} (jarak ${minResDist.toFixed(digits)})`
+      : "belum terbentuk dekat harga";
+  const bbStatus =
+    bbLower > 0 && last.l <= bbLower
+      ? "menyentuh pita bawah BB(20,2)"
+      : bbUpper > 0 && last.h >= bbUpper
+        ? "menyentuh pita atas BB(20,2)"
+        : "di dalam pita BB(20,2)";
+  const rsiStatus =
+    rsi1 <= 35 ? "jenuh jual/oversold" : rsi1 >= 65 ? "jenuh beli/overbought" : "netral";
+  const candleDesc = bullRejection
+    ? "Penolakan Bullish (Pin Bar/Engulfing)"
+    : bearRejection
+      ? "Penolakan Bearish (Pin Bar/Engulfing)"
+      : bullClose
+        ? "Hijau (naik tipis, belum ada penolakan kuat)"
+        : bearClose
+          ? "Merah (turun tipis, belum ada penolakan kuat)"
+          : "Doji/ragu-ragu";
+
+  const buildDetailedReason = (conclusionLine) =>
+    `\n• Tren: M15 ${trendLabelId(m15.trend)} | M5 ${trendLabelId(m5.trend)}` +
+    `\n• Posisi S&R & BB: Support terdekat ${supDistTxt}; Resistance terdekat ${resDistTxt}; harga ${bbStatus}.` +
+    `\n• M1 (Candle Tutup): RSI ${rsi1.toFixed(0)} (${rsiStatus}) | Volume ${volRatio.toFixed(1)}x | ${candleDesc}.` +
+    `\n• Berita USD: ${newsStatus.summary}.` +
+    `\n• Kesimpulan: ${conclusionLine}`;
+
+  // Filter Berita Ekonomi Merah USD (±30 menit): tahan entry agar tidak terkena whipsaw news
+  if (newsStatus && newsStatus.safe === false) {
+    return {
+      signal: "WAIT",
+      confidence_score: 40,
+      expiry_minutes: 5,
+      entry_zone: "-",
+      support_areas: supportAreas,
+      resistance_areas: resistanceAreas,
+      entry_reason: buildDetailedReason(
+        "Entry ditahan sementara karena berdekatan dengan rilis berita merah USD yang berisiko memicu lonjakan acak pada BTC/USD."
+      ),
+      risk_warning: "Hindari entry ±30 menit di sekitar berita merah USD (CPI/NFP/FOMC/PPI).",
+    };
+  }
+
   // Filter Anti-Spike: blokir entry saat terjadi lonjakan candle ekstrem (> 2.8x ATR M1)
   if (m1.is_spike) {
     return {
@@ -725,8 +903,9 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
       entry_zone: "-",
       support_areas: supportAreas,
       resistance_areas: resistanceAreas,
-      entry_reason:
-        "Filter Anti-Spike aktif: terjadi lonjakan candle ekstrem (> 2.8x ATR M1) sehingga rawan whipsaw; tunggu pasar tenang.",
+      entry_reason: buildDetailedReason(
+        "Filter Anti-Spike aktif karena muncul candle ekstrem (> 2.8x ATR M1) yang rawan berbalik mendadak; tunggu 2–3 candle tenang."
+      ),
       risk_warning: "Hindari entry saat volatilitas spike mendadak.",
     };
   }
@@ -858,6 +1037,7 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
 
   if (buyScore >= STOCKITY_MIN_SAFE_SCORE && buyScore >= sellScore + 6) {
     const zoneStr = nearestSup ? formatZoneRange(nearestSup, digits) : price.toFixed(digits);
+    const core = buyReasons.length ? buyReasons.slice(0, 3).join(", ") : "struktur bullish mendukung";
     return {
       signal: "BUY",
       confidence_score: buyScore,
@@ -865,16 +1045,16 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
       entry_zone: zoneStr,
       support_areas: supportAreas,
       resistance_areas: resistanceAreas,
-      entry_reason:
-        "Peluang NAIK valid: " +
-        (buyReasons.length ? buyReasons.slice(0, 3).join(", ") : "struktur bullish mendukung") +
-        ".",
+      entry_reason: buildDetailedReason(
+        `Peluang BUY (NAIK) 5 menit valid karena ${core}.`
+      ),
       risk_warning: "Tetap jaga ukuran modal dan disiplin expiry 5 menit.",
     };
   }
 
   if (sellScore >= STOCKITY_MIN_SAFE_SCORE && sellScore >= buyScore + 6) {
     const zoneStr = nearestRes ? formatZoneRange(nearestRes, digits) : price.toFixed(digits);
+    const core = sellReasons.length ? sellReasons.slice(0, 3).join(", ") : "struktur bearish mendukung";
     return {
       signal: "SELL",
       confidence_score: sellScore,
@@ -882,23 +1062,24 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
       entry_zone: zoneStr,
       support_areas: supportAreas,
       resistance_areas: resistanceAreas,
-      entry_reason:
-        "Peluang TURUN valid: " +
-        (sellReasons.length ? sellReasons.slice(0, 3).join(", ") : "struktur bearish mendukung") +
-        ".",
+      entry_reason: buildDetailedReason(
+        `Peluang SELL (TURUN) 5 menit valid karena ${core}.`
+      ),
       risk_warning: "Tetap jaga ukuran modal dan disiplin expiry 5 menit.",
     };
   }
 
   const weakScore = Math.min(62, Math.max(42, Math.max(buyScore, sellScore)));
-  let waitReason = "Pasar sedang sideways/belum ada pantulan kuat di Area Support maupun Resistance.";
-  if (trappedBetweenWalls) {
-    waitReason = "Harga terjepit sempit di antara Support dan Resistance sehingga rawan false signal.";
+  let waitConclusion =
+    "Belum ada konfluensi kuat antara tren M5/M15 dan pantulan candle M1; tunggu harga menyentuh Support/Resistance dengan penolakan jelas.";
+  if (trappedBetweenWalls && nearestSup && nearestRes) {
+    waitConclusion = `Harga terjepit sempit antara Support (${nearestSup.zone_high.toFixed(digits)}) dan Resistance (${nearestRes.zone_low.toFixed(digits)}), ruang gerak terlalu kecil untuk expiry 5 menit. Tunggu breakout bersih di atas ${nearestRes.zone_high.toFixed(digits)} atau di bawah ${nearestSup.zone_low.toFixed(digits)}.`;
   } else if (
     (isBullTrend(m15.trend) && isBearTrend(m5.trend)) ||
     (isBearTrend(m15.trend) && isBullTrend(m5.trend))
   ) {
-    waitReason = "Arah tren M15 dan M5 sedang bertentangan tanpa konfirmasi pantulan yang jelas.";
+    waitConclusion =
+      "Arah tren M15 dan M5 sedang berlawanan sehingga rawan false signal; tunggu keduanya searah atau muncul penolakan kuat di batas S&R.";
   }
 
   return {
@@ -908,7 +1089,7 @@ export function evaluateStockityAlgorithmic(m15, m5, m1, asset = CRYPTO_PAIR_MAP
     entry_zone: "-",
     support_areas: supportAreas,
     resistance_areas: resistanceAreas,
-    entry_reason: waitReason,
+    entry_reason: buildDetailedReason(waitConclusion),
     risk_warning: "Hindari entry saat sinyal lemah/sideways untuk menjaga modal.",
   };
 }
@@ -1008,7 +1189,7 @@ export function formatStockityMessage(
       `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(digits)}</code>\n` +
       `🧱 <b>Area Support:</b> <code>${escapeHtml(supStr)}</code>\n` +
       `🚧 <b>Area Resistance:</b> <code>${escapeHtml(resStr)}</code>\n\n` +
-      `💡 <b>Alasan:</b> ${escapeHtml(analysis.entry_reason || "Kondisi pasar belum aman / masih rawan false signal.")}` +
+      `💡 <b>Alasan &amp; Detail Analisa:</b>${escapeHtml(analysis.entry_reason || "\n• Kondisi pasar belum aman / masih rawan false signal.")}` +
       `${autoWatchNote}\n\n` +
       `<i>⚠️ Edukasi/read-only (aset crypto real ${escapeHtml(pairLabel)}, bukan Crypto IDX). ${elapsedSec.toFixed(1)}s.</i>`
     );
@@ -1038,7 +1219,7 @@ export function formatStockityMessage(
     `💵 <b>Harga:</b> <code>${m1.current_price.toFixed(digits)}</code>\n` +
     `🧱 <b>Area Support:</b> <code>${escapeHtml(supStr)}</code>\n` +
     `🚧 <b>Area Resistance:</b> <code>${escapeHtml(resStr)}</code>\n\n` +
-    `💡 <b>Alasan:</b> ${escapeHtml(analysis.entry_reason || "-")}\n\n` +
+    `💡 <b>Alasan &amp; Detail Analisa:</b>${escapeHtml(analysis.entry_reason || "\n• -")}\n\n` +
     `<i>⚠️ Edukasi/read-only (aset crypto real ${escapeHtml(pairLabel)}, bukan Crypto IDX). ${elapsedSec.toFixed(1)}s.</i>`
   );
 }
@@ -1108,14 +1289,19 @@ async function fetchStockityMarketData(asset) {
 async function runStockityAnalysis(env, asset, preloaded = null, options = {}) {
   const startedAt = Date.now();
   const useGemini = Boolean(options.useGemini) && Boolean(env.GEMINI_API_KEY);
-  const { m15, m5, m1, feedSource } = preloaded || (await fetchStockityMarketData(asset));
+  const [marketData, newsInfo] = await Promise.all([
+    preloaded ? Promise.resolve(preloaded) : fetchStockityMarketData(asset),
+    checkUsdHighImpactNews(startedAt),
+  ]);
+  const { m15, m5, m1, feedSource } = marketData;
 
   let analysis = null;
-  if (useGemini) {
+  if (useGemini && newsInfo.safe) {
     const payloadForGemini = {
       pair: asset.display,
       platform: "Stockity Crypto (1m chart, expiry 5 menit, Real Market)",
       current_price: m1.current_price,
+      usd_news_status: newsInfo.summary,
       timeframes: { M15: m15, M5: m5, M1: m1 },
     };
     try {
@@ -1131,11 +1317,11 @@ async function runStockityAnalysis(env, asset, preloaded = null, options = {}) {
   }
 
   if (!analysis) {
-    analysis = evaluateStockityAlgorithmic(m15, m5, m1, asset);
+    analysis = evaluateStockityAlgorithmic(m15, m5, m1, asset, newsInfo);
   }
 
   const elapsedSec = (Date.now() - startedAt) / 1000;
-  return { analysis, m15, m5, m1, feedSource, elapsedSec };
+  return { analysis, m15, m5, m1, feedSource, elapsedSec, newsInfo };
 }
 
 async function loadStockityState(env) {
