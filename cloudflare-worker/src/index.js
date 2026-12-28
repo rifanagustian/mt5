@@ -1361,9 +1361,14 @@ async function handleTelegramUpdate(update, env) {
         env,
         chatId,
         "⏳ <b>Loading...</b>\n" +
-          "Sedang menganalisis <b>XAU/USD &amp; BTC/USD (H4/H1 → M5 S&amp;R + S&amp;D)</b>...\n" +
+          "Sedang menganalisis <b>XAU/USD &amp; BTC/USD (H4/H1 → M5 SMC Zero-Floating)</b>...\n" +
           "<i>Pesan loading ini akan otomatis terhapus saat sinyal terkirim.</i>"
       );
+      // Jika workflow sebelumnya sedang OFF (/off), aktifkan otomatis dulu agar tidak gagal HTTP 422
+      const wf = await getWorkflowState(env);
+      if (wf.state !== "active") {
+        await setWorkflowEnabled(env, true);
+      }
       await dispatchWorkflow(env, true, chatId, loadingMsgId ? String(loadingMsgId) : "");
       return;
     }
@@ -1434,15 +1439,19 @@ async function handleTelegramUpdate(update, env) {
       );
     }
   } catch (err) {
-    console.error("Command handling error:", err && err.message ? err.message : err);
+    const rawMsg = err && err.message ? String(err.message) : "Error tidak diketahui";
+    console.error("Command handling error:", rawMsg);
     if (loadingMsgId) {
       await deleteTelegramMessage(env, chatId, loadingMsgId);
     }
+    const isDisabledErr = rawMsg.includes("422") || rawMsg.toLowerCase().includes("disabled");
+    const hint = isDisabledErr
+      ? "Sistem MT5 sebelumnya sedang OFF (dijeda lewat <code>/off</code>). Kirim <code>/on</code> atau <code>/start</code> untuk menyalakan kembali."
+      : "Pastikan secret <code>GITHUB_TOKEN</code> (izin <i>Actions: Read and write</i>) sudah terpasang benar di Cloudflare Worker.";
     await sendTelegramMessage(
       env,
       chatId,
-      "⚠️ <b>Gagal memicu GitHub Actions.</b>\n" +
-        "Pastikan secret <code>GITHUB_TOKEN</code> (izin <i>Actions: Read and write</i>) sudah terpasang benar di Cloudflare Worker."
+      `⚠️ <b>Gagal memicu GitHub Actions.</b>\n${hint}\n<i>Detail: <code>${escapeHtml(rawMsg.slice(0, 140))}</code></i>`
     );
   }
 }
