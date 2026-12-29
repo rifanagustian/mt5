@@ -238,8 +238,8 @@ class AppConfig:
         default_factory=lambda: {"XAUUSD": 50.0, "BTCUSD": 100.0}
     )
 
-    # Mode mesin analisis & parameter strategi SMC Zero-Floating (H4 -> H1 -> M5)
-    engine_mode: str = "smc"  # "smc" (algoritmik deterministik) atau "gemini"
+    # Mode mesin analisis ("gemini" = H4/H1 tren -> M5 S&R + S&D original, "smc" = opsional algoritmik)
+    engine_mode: str = "gemini"
     min_rr_ratio: float = 2.0
     proximity_atr_multiplier: float = 2.5
     sl_atr_buffer_multiplier: float = 0.35
@@ -548,7 +548,7 @@ def load_config(
             "DEFAULT_MAX_SPREAD_POINTS", os.getenv("DEFAULT_MAX_SPREAD_POINTS"), 30.0
         ),
         max_spread_points_map=_parse_spread_map(os.getenv("MAX_SPREAD_POINTS_JSON")),
-        engine_mode=os.getenv("ENGINE_MODE", "smc").strip().lower() or "smc",
+        engine_mode=os.getenv("ENGINE_MODE", "gemini").strip().lower() or "gemini",
         min_rr_ratio=_parse_float("MIN_RR_RATIO", os.getenv("MIN_RR_RATIO"), 2.0),
         proximity_atr_multiplier=_parse_float(
             "PROXIMITY_ATR_MULTIPLIER", os.getenv("PROXIMITY_ATR_MULTIPLIER"), 2.5
